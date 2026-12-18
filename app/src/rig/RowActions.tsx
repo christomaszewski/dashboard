@@ -6,11 +6,11 @@ import { useRigContext } from "./RigContext";
 import type { RigStackRow } from "./types";
 import { useRigSubmit } from "./useRigSubmit";
 
-/** The lifecycle service driving a row, if its instance advertises one (same vehicle first). */
+/** A deployment row can only control a lifecycle service on its own vehicle. */
 export function useRowLifecycle(row: RigStackRow): LifecycleService | undefined {
   const { find } = useLifecycleContext();
   const { agent } = useRigContext();
-  return (agent ? find(`${agent.vehicleId}/${row.name}`) : undefined) ?? find(row.name);
+  return agent ? find(`${agent.vehicleId}/${row.name}`) : undefined;
 }
 
 /**
@@ -30,7 +30,8 @@ export function RowActions({ row, confirm = false, runLabel }: { row: RigStackRo
   const rigActions = actions.filter((a): a is RowAction & { kind: "rig" } => a.kind === "rig");
   if (actions.length === 0) return null;
   return (
-    <span className="rig-actions">
+    // Confirmations belong to one vehicle, even when the next agent has identical row names.
+    <span className="rig-actions" key={agent?.vehicleId}>
       {lifecycle && lifecycleActions.length > 0 && (
         <LifecycleButtons service={lifecycle} transitions={lifecycleActions.map((a) => a.transition)} confirm={confirm} runId={runLabel ?? undefined} />
       )}

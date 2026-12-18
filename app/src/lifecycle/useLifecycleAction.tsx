@@ -37,33 +37,30 @@ export function useLifecycleAction(service: LifecycleService, opts: { confirm?: 
   const { transport, status } = useTransportContext();
   const online = !!transport && status === "connected";
   const [phase, setPhase] = useState<LifecyclePhase>({ kind: "idle" });
-  const flashTimer = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (flashTimer.current !== null) clearTimeout(flashTimer.current);
-    },
-    [],
-  );
+  const pending = useRef(false);
 
-  const flash = (next: LifecyclePhase) => {
-    setPhase(next);
-    if (flashTimer.current !== null) clearTimeout(flashTimer.current);
-    flashTimer.current = window.setTimeout(() => setPhase({ kind: "idle" }), FLASH_MS);
-  };
+  useEffect(() => {
+    if (phase.kind !== "ok" && phase.kind !== "warn" && phase.kind !== "err") return;
+    const timer = window.setTimeout(() => setPhase(current => current === phase ? { kind: "idle" } : current), FLASH_MS);
+    return () => clearTimeout(timer);
+  }, [phase]);
 
   const fire = async (transition: string) => {
-    if (!transport) return;
+    if (!transport || pending.current) return;
+    pending.current = true;
     setPhase({ kind: "calling", transition });
     try {
       const r = await changeState(transport, service.key, transition, {
         runId: opts.runId, expected: service.descriptor.recording_settings,
       });
-      if (!r.ok) flash({ kind: "err", message: `${transition} refused: ${r.error ?? "no reason given"}` });
-      else if (r.error || r.session?.truncated) flash({ kind: "warn", summary: summarizeTransition(transition, r) });
-      else flash({ kind: "ok", summary: summarizeTransition(transition, r) });
+      if (!r.ok) setPhase({ kind: "err", message: `${transition} refused: ${r.error ?? "no reason given"}` });
+      else if (r.error || r.session?.truncated) setPhase({ kind: "warn", summary: summarizeTransition(transition, r) });
+      else setPhase({ kind: "ok", summary: summarizeTransition(transition, r) });
     } catch (e) {
       const message = e instanceof LifecycleError ? `${e.kind}: ${e.message}` : String(e);
-      flash({ kind: "err", message });
+      setPhase({ kind: "err", message });
+    } finally {
+      pending.current = false;
     }
   };
 

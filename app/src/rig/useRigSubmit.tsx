@@ -21,28 +21,26 @@ const FLASH_MS = 6000;
 export function useRigSubmit(opts: { confirm?: boolean } = {}) {
   const { submit } = useRigContext();
   const [phase, setPhase] = useState<SubmitPhase>({ kind: "idle" });
-  const timer = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (timer.current !== null) clearTimeout(timer.current);
-    },
-    [],
-  );
+  const pending = useRef(false);
 
-  const flash = (next: SubmitPhase) => {
-    setPhase(next);
-    if (timer.current !== null) clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setPhase({ kind: "idle" }), FLASH_MS);
-  };
+  useEffect(() => {
+    if (phase.kind !== "ok" && phase.kind !== "err") return;
+    const timer = window.setTimeout(() => setPhase(current => current === phase ? { kind: "idle" } : current), FLASH_MS);
+    return () => clearTimeout(timer);
+  }, [phase]);
 
   const fire = async (token: string, req: RigJobRequest) => {
+    if (pending.current) return;
+    pending.current = true;
     setPhase({ kind: "calling", token });
     try {
       const r = await submit(req);
-      if (r.ok) flash({ kind: "ok", token, summary: `${req.verb} queued${r.job_id ? ` (${r.job_id})` : ""}` });
-      else flash({ kind: "err", token, message: `${req.verb} refused: ${r.error ?? "no reason given"}` });
+      if (r.ok) setPhase({ kind: "ok", token, summary: `${req.verb} queued${r.job_id ? ` (${r.job_id})` : ""}` });
+      else setPhase({ kind: "err", token, message: `${req.verb} refused: ${r.error ?? "no reason given"}` });
     } catch (e) {
-      flash({ kind: "err", token, message: e instanceof RigError ? `${e.kind}: ${e.message}` : String(e) });
+      setPhase({ kind: "err", token, message: e instanceof RigError ? `${e.kind}: ${e.message}` : String(e) });
+    } finally {
+      pending.current = false;
     }
   };
 
