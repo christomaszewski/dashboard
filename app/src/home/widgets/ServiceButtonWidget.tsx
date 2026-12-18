@@ -36,14 +36,14 @@ export function ServiceButtonWidget({ widget, compact = false }: { widget: Servi
   const online = !!transport && status === "connected"; // an outage disables the button, no call is queued
   const graph = useScopedGraph(widget.service ? [serviceQuery(widget.service)] : [], { withServerNodes: true });
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
-  const flashTimer = useRef<number | null>(null);
+  const pending = useRef(false);
 
-  useEffect(
-    () => () => {
-      if (flashTimer.current !== null) clearTimeout(flashTimer.current);
-    },
-    [],
-  );
+  // Expire only the result that started this timer, never a later confirmation or call.
+  useEffect(() => {
+    if (phase.kind !== "ok" && phase.kind !== "err") return;
+    const timer = window.setTimeout(() => setPhase(current => current === phase ? { kind: "idle" } : current), FLASH_MS);
+    return () => clearTimeout(timer);
+  }, [phase]);
 
   const entry = graph.services.find((s) => s.name === widget.service && s.servers.length > 0);
   const typeMismatch =
@@ -51,26 +51,20 @@ export function ServiceButtonWidget({ widget, compact = false }: { widget: Servi
       ? `graph advertises ${entry.typeName}, config says ${widget.srv_type}`
       : undefined;
 
-  const flash = (next: Phase) => {
-    setPhase(next);
-    if (flashTimer.current !== null) clearTimeout(flashTimer.current);
-    flashTimer.current = window.setTimeout(() => setPhase({ kind: "idle" }), FLASH_MS);
-  };
-
   const fire = async () => {
-    if (!transport) return;
+    if (!transport || pending.current) return;
+    pending.current = true;
     setPhase({ kind: "calling" });
     try {
       const result = await callService(transport, graph, widget.service, widget.request ?? {}, {
         timeoutMs: widget.timeout_s !== undefined ? widget.timeout_s * 1000 : undefined,
       });
-      flash({ kind: "ok", summary: summarize(result.response) });
+      setPhase({ kind: "ok", summary: summarize(result.response) });
     } catch (e) {
       const { text, unknown } = describeCallError(e);
-      if (unknown) {
-        if (flashTimer.current !== null) clearTimeout(flashTimer.current);
-        setPhase({ kind: "unknown", message: text }); // stays until acted on: not a 4 s flash
-      } else flash({ kind: "err", message: text });
+      setPhase({ kind: unknown ? "unknown" : "err", message: text });
+    } finally {
+      pending.current = false;
     }
   };
 

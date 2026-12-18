@@ -66,15 +66,15 @@ function RecorderRow({ rec, widget }: { rec: Recorder; widget: BagRecordersWidge
   const graph = useScopedGraph([servicePrefixQuery(rec.base)], { withServerNodes: true });
   const [state, setState] = useState<RecState>("unknown");
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
-  const flashTimer = useRef<number | null>(null);
-  const alive = useRef(true);
+  const [uncertain, setUncertain] = useState<{ action: BagRecorderAction; text: string }>();
+  const pending = useRef(false);
+
+  // Only the result that started this timer can expire. An uncertain result stays until a call.
   useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-      if (flashTimer.current !== null) clearTimeout(flashTimer.current);
-    };
-  }, []);
+    if (phase.kind !== "ok" && phase.kind !== "err") return;
+    const timer = window.setTimeout(() => setPhase(current => current === phase ? { kind: "idle" } : current), FLASH_MS);
+    return () => clearTimeout(timer);
+  }, [phase]);
 
   // Poll is_paused: the recorder publishes no state, so the state is asked for, every poll_s.
   useEffect(() => {
@@ -83,9 +83,9 @@ function RecorderRow({ rec, widget }: { rec: Recorder; widget: BagRecordersWidge
     const tick = async () => {
       try {
         const r = await callService(transport, graph, `${rec.base}/is_paused`, {}, { timeoutMs: 2000 });
-        if (!stop && alive.current) setState(r.response["paused"] === true ? "paused" : "recording");
+        if (!stop) setState(r.response["paused"] === true ? "paused" : "recording");
       } catch {
-        if (!stop && alive.current) setState("unknown");
+        if (!stop) setState("unknown");
       }
     };
     void tick();
@@ -96,31 +96,35 @@ function RecorderRow({ rec, widget }: { rec: Recorder; widget: BagRecordersWidge
     };
   }, [transport, graph, rec.base, widget.poll_s]);
 
-  const flash = (next: Phase) => {
-    setPhase(next);
-    if (flashTimer.current !== null) clearTimeout(flashTimer.current);
-    flashTimer.current = window.setTimeout(() => alive.current && setPhase({ kind: "idle" }), FLASH_MS);
-  };
   const fire = async (action: BagRecorderAction) => {
-    if (!transport) return;
+    if (!transport || pending.current) return;
+    pending.current = true;
+    setUncertain(undefined);
     setPhase({ kind: "calling" });
     try {
       // omitted request fields zero-fill: Resume/SplitBagfile with a zero time = now
       const r = await callService(transport, graph, `${rec.base}/${ACTION_SERVICE[action]}`, {}, { timeoutMs: 5000 });
       const problem = explain(action, r.response as Record<string, unknown>);
-      if (problem) flash({ kind: "err", text: problem });
+      if (problem) setPhase({ kind: "err", text: problem });
       else {
         if (action === "pause") setState("paused");
         if (action === "resume") setState("recording");
-        flash({ kind: "ok", text: `${action}: ok` });
+        setPhase({ kind: "ok", text: `${action}: ok` });
       }
     } catch (e) {
-      flash({ kind: "err", text: describeCallError(e).text });
+      const { text, unknown } = describeCallError(e);
+      if (unknown) {
+        setUncertain({ action, text });
+        setPhase({ kind: "idle" });
+      } else setPhase({ kind: "err", text });
+    } finally {
+      pending.current = false;
     }
   };
   const click = (action: BagRecorderAction) => {
     if (phase.kind === "calling") return;
-    if (widget.confirm && action !== "resume" && !(phase.kind === "confirm" && phase.action === action)) {
+    const needsConfirmation = uncertain?.action === action || (widget.confirm && action !== "resume");
+    if (needsConfirmation && !(phase.kind === "confirm" && phase.action === action)) {
       setPhase({ kind: "confirm", action });
       return;
     }
@@ -147,13 +151,14 @@ function RecorderRow({ rec, widget }: { rec: Recorder; widget: BagRecordersWidge
             title={`${a} ${name}`}
             onClick={() => click(a)}
           >
-            {phase.kind === "confirm" && phase.action === a ? "confirm?" : a}
+            {phase.kind === "confirm" && phase.action === a ? (uncertain?.action === a ? "retry? may repeat" : "confirm?") : a}
           </button>
         ))}
       </span>
       {(phase.kind === "ok" || phase.kind === "err") && (
         <span className={`recorder-note dim mono${phase.kind === "err" ? " is-err" : ""}`}>{phase.text}</span>
       )}
+      {uncertain && <span className="recorder-note widget-sub mono is-warn" role="alert">{uncertain.action}: {uncertain.text}</span>}
     </div>
   );
 }

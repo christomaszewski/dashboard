@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BagRecordersWidgetConfig } from "../../config/schema";
 import { EMPTY_GRAPH, type RosGraph, type ServiceEntry } from "../../ros/graph";
@@ -14,7 +14,10 @@ vi.mock("../../services/callService", async (importOriginal) => ({
 }));
 const call = vi.mocked(callService);
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 beforeEach(() => {
   call.mockReset(); // braces: a hook RETURNING the mock would register it as a cleanup (called bare)
 });
@@ -87,6 +90,56 @@ describe("discoverRecorders", () => {
 });
 
 describe("BagRecordersWidget", () => {
+  it("keeps the recorder locked while the next call outlives the previous result", async () => {
+    vi.useFakeTimers();
+    recorder({});
+    renderWith(<BagRecordersWidget widget={widget({ recorders: [LOGGER] })} />, { graph: graph(), transport });
+    const split = screen.getByRole("button", { name: "split" }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(split); });
+    expect(screen.getByText("split: ok")).toBeTruthy();
+    await act(() => vi.advanceTimersByTimeAsync(1500));
+    call.mockImplementationOnce(() => new Promise(() => {}));
+    fireEvent.click(split);
+    await act(() => vi.advanceTimersByTimeAsync(2600));
+    expect([...row(LOGGER).querySelectorAll("button")].every(b => b.disabled)).toBe(true);
+    fireEvent.click(split);
+    expect(call.mock.calls.filter(c => c[2] === `${LOGGER}/split_bagfile`)).toHaveLength(2);
+  });
+
+  it("retains an uncertain snapshot across status polls and requires a deliberate retry", async () => {
+    vi.useFakeTimers();
+    recorder({});
+    renderWith(<BagRecordersWidget widget={widget({ actions: ["snapshot"], recorders: [LOGGER] })} />, { graph: graph(), transport });
+    const snapshot = screen.getByRole("button", { name: "snapshot" });
+    const snapshots = () => call.mock.calls.filter(c => c[2] === `${LOGGER}/snapshot`);
+    call.mockRejectedValueOnce(new ServiceCallError("timeout", `${LOGGER}/snapshot`, "no reply"));
+    await act(async () => { fireEvent.click(snapshot); });
+    await act(() => vi.advanceTimersByTimeAsync(7000));
+    expect(screen.getByText(/snapshot: outcome unknown/)).toBeTruthy();
+    fireEvent.click(snapshot);
+    expect(snapshot.textContent).toBe("retry? may repeat");
+    expect(snapshots()).toHaveLength(1);
+    await act(async () => { fireEvent.click(snapshot); });
+    expect(snapshots()).toHaveLength(2);
+    expect(screen.getByText("snapshot: ok")).toBeTruthy();
+    expect(screen.queryByText(/outcome unknown/)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(4100));
+    expect(screen.queryByText("snapshot: ok")).toBeNull();
+  });
+
+  it("confirms an uncertain resume even though a normal resume is immediate", async () => {
+    recorder({ [LOGGER]: true });
+    renderWith(<BagRecordersWidget widget={widget({ recorders: [LOGGER], confirm: true })} />, { graph: graph(), transport });
+    await waitFor(() => expect(buttons(LOGGER)).toEqual(["resume", "split"]));
+    const resume = screen.getByRole("button", { name: "resume" });
+    call.mockRejectedValueOnce(new ServiceCallError("disconnected", `${LOGGER}/resume`, "connection lost"));
+    await act(async () => { fireEvent.click(resume); });
+    expect(screen.getByText(/resume: outcome unknown/)).toBeTruthy();
+    fireEvent.click(resume);
+    expect(resume.textContent).toBe("retry? may repeat");
+    expect(call.mock.calls.filter(c => c[2] === `${LOGGER}/resume`)).toHaveLength(1);
+  });
+
   it("lists every recorder on the graph by namespace, polls is_paused for its state", async () => {
     recorder({ [AUX]: true });
     renderWith(<BagRecordersWidget widget={widget()} />, { graph: graph(), transport });
@@ -132,7 +185,7 @@ describe("BagRecordersWidget", () => {
 
     call.mockRejectedValue(new ServiceCallError("timeout", `${LOGGER}/snapshot`, "no reply in 5000 ms"));
     fireEvent.click(row(LOGGER).querySelectorAll("button")[1]);
-    await waitFor(() => expect(row(LOGGER).querySelector(".recorder-note.is-err")!.textContent).toBe("outcome unknown — it may have run; check before retrying (timeout: no reply in 5000 ms)"));
+    await waitFor(() => expect(row(LOGGER).querySelector(".recorder-note.is-warn")!.textContent).toBe("snapshot: outcome unknown — it may have run; check before retrying (timeout: no reply in 5000 ms)"));
   });
 
   it("confirm: the first click arms the button, the second fires; resume never asks", async () => {

@@ -1,5 +1,7 @@
 import { useContext } from "react";
 import type { StatusWidgetConfig } from "../../config/schema";
+import { useNow } from "../../health/useHealth";
+import { useTransportContext } from "../../transport/TransportContext";
 import { TopicSourceCtx, useVehicleState } from "../../vstate/VehicleStateContext";
 import { useVehicleItem } from "../../vstate/useVehicleItem";
 import { useStreamsContext } from "../../streams/StreamsContext";
@@ -71,14 +73,26 @@ function NodeStatus({ widget, compact }: { widget: StatusWidgetConfig; compact?:
   );
 }
 
+// Allow one full vehicle poll deadline (8 s) and a retry before marking a silent link stale.
+const RATE_POLL_STALE_MS = 10_000;
+
 /** Rate-only watch off the shared TopicStore — never resolves/decodes the type (decode: false). */
 function TopicHzStatus({ widget, compact }: { widget: StatusWidgetConfig; compact?: boolean }) {
-  const { topic, snapshot } = useTopic(widget.topic, {
+  const { topic, snapshot, via } = useTopic(widget.topic, {
     windowMs: (widget.window_s ?? 5) * 1000,
     decode: false,
   });
+  const { status } = useTransportContext();
+  const { client } = useVehicleState();
+  useNow(); // Transport errors can leave the last snapshot unchanged.
+  if (via === "vehicle" && snapshot?.error)
+    return <StatusCard label={widget.label} level="err" detail="!" mono={snapshot.error} compact={compact} />;
   if (!topic)
     return <StatusCard label={widget.label} level="idle" detail="waiting for topic" mono={widget.topic} compact={compact} />;
+  const lastPoll = via === "vehicle" ? client?.lastResponseMonoMs() : undefined;
+  const silent = lastPoll !== undefined && performance.now() - lastPoll > RATE_POLL_STALE_MS;
+  if (status !== "connected" || silent || snapshot?.stale)
+    return <StatusCard label={widget.label} level="warn" detail={status !== "connected" ? "offline" : "stale"} mono={widget.topic} compact={compact} />;
   const hz = snapshot?.hz;
   const level: Level =
     hz === undefined ? "err" : widget.min_hz !== undefined && hz < widget.min_hz ? "warn" : "ok";

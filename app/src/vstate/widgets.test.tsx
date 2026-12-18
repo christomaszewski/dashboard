@@ -6,6 +6,7 @@ import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EMPTY_GRAPH, buildGraph } from "../ros/graph";
 import { RosGraphCtx } from "../ros/RosGraphContext";
+import { TransportCtx } from "../transport/TransportContext";
 import { parseWidget } from "../config/schema";
 import type { TopicValueWidgetConfig, StatusWidgetConfig } from "../config/schema";
 import { TopicValueWidget } from "../home/widgets/TopicValueWidget";
@@ -44,7 +45,9 @@ function show(ui: ReactElement, value: Partial<VehicleStateValue> = {}, vehicle 
   return render(
     <RosGraphCtx.Provider value={{ graph: EMPTY_GRAPH, resolver: null, store: null }}>
       <VehicleStateCtx.Provider value={{ enabled: true, client, ...value }}>
-        <WidgetTopicSource setting={vehicle}>{ui}</WidgetTopicSource>
+        <TransportCtx.Provider value={{ status: "connected", transport: link, locator: "ws://test", error: "" }}>
+          <WidgetTopicSource setting={vehicle}>{ui}</WidgetTopicSource>
+        </TransportCtx.Provider>
       </VehicleStateCtx.Provider>
     </RosGraphCtx.Provider>,
   );
@@ -53,6 +56,7 @@ function show(ui: ReactElement, value: Partial<VehicleStateValue> = {}, vehicle 
 const settle = () => act(() => vi.advanceTimersByTimeAsync(300));
 const registered = () => (link.calls.find((c) => c.op === "view")?.body as { items: unknown[] } | undefined)?.items;
 const readout = (yaml: object) => parseWidget({ type: "topic_value", label: "Battery", topic: "/battery", ...yaml }) as TopicValueWidgetConfig;
+const rate = () => parseWidget({ type: "status", label: "BMS", source: "topic_hz", topic: "/battery", min_hz: 5, window_s: 2 }) as StatusWidgetConfig;
 
 describe("Home widgets on vehicle state", () => {
   it("asks for exactly the readout's field at its display precision", async () => {
@@ -85,12 +89,60 @@ describe("Home widgets on vehicle state", () => {
 
   it("measures a rate-only status on the vehicle and never decodes it", async () => {
     store.emit(batteryKey, { hz: 9.9 });
-    const widget = parseWidget({ type: "status", label: "BMS", source: "topic_hz", topic: "/battery", min_hz: 5, window_s: 2 }) as StatusWidgetConfig;
-    show(<StatusWidget widget={widget} />);
+    show(<StatusWidget widget={rate()} />);
     await settle();
     expect(registered()).toEqual([{ topic: "/battery", hz: true, window_ms: 2000 }]);
     expect(store.acquired[0].opts).toEqual({ windowMs: 2000, decode: false });
     expect(screen.getByText("9.9 Hz")).toBeTruthy();
+  });
+
+  it("removes the healthy rate while the state service is unreachable and restores it on recovery", async () => {
+    store.emit(batteryKey, { hz: 9.9 });
+    const { container } = show(<StatusWidget widget={rate()} />);
+    await settle();
+    expect(container.querySelector(".pill.ok")?.textContent).toBe("9.9 Hz");
+    link.server = null;
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(container.querySelector(".pill.ok")).toBeNull();
+    expect(screen.getByText(/vehicle state service not reachable/)).toBeTruthy();
+    link.server = server;
+    store.emit(batteryKey, { hz: 8.1 });
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    expect(container.querySelector(".pill.ok")?.textContent).toBe("8.1 Hz");
+  });
+
+  it("marks a retained rate stale when the vehicle stops seeing samples", async () => {
+    store.emit(batteryKey, { hz: 9.9, lastAt: performance.now() });
+    const { container } = show(<StatusWidget widget={rate()} compact />);
+    await settle();
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    act(() => server.tick());
+    await settle();
+    expect(container.querySelector(".pill.warn")?.textContent).toMatch(/stale/);
+  });
+
+  it("shows offline immediately when reconnecting even with a recent healthy rate", async () => {
+    store.emit(batteryKey, { hz: 9.9 });
+    const { container } = show(
+      <TransportCtx.Provider value={{ status: "reconnecting", transport: link, locator: "ws://test", error: "" }}>
+        <StatusWidget widget={rate()} />
+      </TransportCtx.Provider>,
+    );
+    await settle();
+    expect(container.querySelector(".pill.warn")?.textContent).toBe("offline");
+  });
+
+  it("counts unchanged polls as fresh but ages out a silent poll stream", async () => {
+    store.emit(batteryKey, { hz: 9.9 });
+    const { container } = show(<StatusWidget widget={rate()} />);
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(container.querySelector(".pill.ok")?.textContent).toBe("9.9 Hz");
+    link.down = true; // Transport errors retain the old value, without a snapshot error.
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(container.querySelector(".pill.warn")?.textContent).toMatch(/stale/);
+    link.down = false;
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(container.querySelector(".pill.ok")?.textContent).toBe("9.9 Hz");
   });
 
   it("rounds a gauge finely enough for its arc", async () => {

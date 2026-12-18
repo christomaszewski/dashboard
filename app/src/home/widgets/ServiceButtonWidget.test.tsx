@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServiceButtonWidgetConfig } from "../../config/schema";
 import { EMPTY_GRAPH, type RosGraph, type ServiceEntry } from "../../ros/graph";
@@ -14,7 +14,10 @@ vi.mock("../../services/callService", async (importOriginal) => ({
   callService: vi.fn(),
 }));
 const call = vi.mocked(callService);
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 beforeEach(() => {
   call.mockReset();
 });
@@ -27,6 +30,36 @@ const widget: ServiceButtonWidgetConfig = { type: "service_button", label: "Snap
 const transport = {} as Transport;
 
 describe("a service button on a lossy link", () => {
+  it("keeps the next action disabled when the previous result expires", async () => {
+    vi.useFakeTimers();
+    call.mockResolvedValueOnce({ response: { success: true }, raw: new Uint8Array(), serverKeyexpr: "k", rttMs: 3 });
+    call.mockImplementationOnce(() => new Promise(() => {}));
+    renderWith(<ServiceButtonWidget widget={widget} />, { graph, transport });
+    const button = screen.getByRole("button") as HTMLButtonElement;
+    await act(async () => { fireEvent.click(button); });
+    expect(screen.getByText("success")).toBeTruthy();
+    await act(() => vi.advanceTimersByTimeAsync(1500));
+    fireEvent.click(button);
+    expect(button.disabled).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(2600));
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the next confirmation armed when the previous result expires", async () => {
+    vi.useFakeTimers();
+    call.mockResolvedValue({ response: { success: true }, raw: new Uint8Array(), serverKeyexpr: "k", rttMs: 3 });
+    renderWith(<ServiceButtonWidget widget={{ ...widget, confirm: true }} />, { graph, transport });
+    const button = screen.getByRole("button");
+    fireEvent.click(button);
+    await act(async () => { fireEvent.click(button); });
+    fireEvent.click(button);
+    await act(() => vi.advanceTimersByTimeAsync(4100));
+    expect(button.textContent).toBe("confirm?");
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
   it("says the outcome is unknown after a timeout, and makes the retry deliberate", async () => {
     call.mockRejectedValueOnce(new ServiceCallError("timeout", "/logger/snapshot", "no reply within 5000 ms"));
     renderWith(<ServiceButtonWidget widget={widget} />, { graph, transport });
