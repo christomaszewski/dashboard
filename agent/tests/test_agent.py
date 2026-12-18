@@ -3,6 +3,7 @@
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from helpers import (STATUS_JSON, FakeRunner, Query, Session, make_config, make_tree, result, scripted_run_rig,
                      status_run_rig, tmpdir)
@@ -175,8 +176,92 @@ class QueryTests(unittest.TestCase):
         self.assertIn("inert", h.query(BASE + "/run/x")["error"])
         self.assertIsNone(h.query(BASE)["data_dir"])
 
+    def test_identity_change_blocks_registry_and_docker_reads_on_the_old_key(self):
+        h = self.h
+        self.addCleanup(h.agent.close)
+        h.agent._run_rig = status_run_rig({**STATUS_JSON, "vehicle_id": 2})
+        self.assertFalse(h.agent.poll_once())
+        error = h.query(BASE + "/state")["error"]
+        reader = Mock()
+        h.agent.runs_doc = h.agent.run_doc = reader
+        h.agent._docker_logs.containers = h.agent._docker_logs.logs = reader
+        for key, payload in (("/runs", None), ("/run/example", None), ("/docker/containers", None),
+                             ("/docker/logs", json.dumps({"container_id": "a" * 64}).encode())):
+            with self.subTest(key=key):
+                self.assertEqual(h.query(BASE + key, payload), {"schema_version": 1, "ok": False, "error": error})
+        reader.assert_not_called()
+        self.assertFalse(h.agent._refresh_registry(force=True))
+        self.assertTrue(h.query(BASE + "/jobs")["ok"])
+
+    def test_registry_result_is_discarded_if_identity_changes_during_read(self):
+        h = self.h
+        self.addCleanup(h.agent.close)
+
+        def read():
+            h.agent._run_rig = status_run_rig({**STATUS_JSON, "vehicle_id": 2})
+            h.agent.poll_once()
+            return {"ok": True, "runs": ["different-vehicle"]}
+
+        h.agent.runs_doc = read
+        result = h.query(BASE + "/runs")
+        self.assertFalse(result["ok"])
+        self.assertIn("vehicle_id changed", result["error"])
+        self.assertNotIn("runs", result)
+
 
 class JobTests(unittest.TestCase):
+    def test_changed_vehicle_id_freezes_snapshot_and_blocks_jobs_until_restart(self):
+        h = Harness()
+        self.addCleanup(h.agent.close)
+        self.assertTrue(h.agent.poll_once())
+        old = h.agent.state_doc()
+        h.agent._run_rig = status_run_rig({**STATUS_JSON, "vehicle_id": 2, "vehicle": "different", "stacks": []})
+        h.t[0] += 10
+        self.assertFalse(h.agent.poll_once())
+        state = h.query(BASE + "/state")
+        self.assertFalse(state["ok"])
+        self.assertIn("vehicle_id changed", state["error"])
+        self.assertEqual(state, {**old, "ok": False, "error": state["error"]})
+        self.assertEqual(h.states()[-1], state)
+        self.assertEqual(h.query(BASE)["vehicle"], old["vehicle"])
+        self.assertFalse(h.query(BASE + "/jobs/submit", b'{"verb":"up"}')["ok"])
+        # A registry refresh and a subsequent status result cannot re-enable the old key.
+        h.agent._rebuild(h.t[0])
+        h.agent._run_rig = status_run_rig()
+        self.assertFalse(h.agent.poll_once())
+        self.assertEqual(h.agent.state_doc(), state)
+        self.assertEqual(h.agent.submit(b'{"verb":"down"}'), {"ok": False, "error": state["error"]})
+        self.assertEqual(h.runner.spawned, [])
+        self.assertEqual(h.store.list(), [])
+
+    def test_vehicle_change_between_submission_and_dispatch_blocks_queued_job(self):
+        h = Harness()
+        self.addCleanup(h.agent.close)
+        h.agent.poll_once()
+        h.agent._dispatch = lambda *args: None
+        job_id = h.agent.submit(b'{"verb":"up"}')["job_id"]
+        h.agent._run_rig = status_run_rig({**STATUS_JSON, "vehicle_id": 2})
+        self.assertFalse(h.agent.poll_once())
+        h.agent._start_job(job_id)
+        self.assertEqual(h.runner.spawned, [])
+        self.assertEqual(h.store.load(job_id).state, "failed")
+        self.assertIn("vehicle_id changed", h.store.load(job_id).error)
+
+    def test_vehicle_change_preserves_supervision_of_a_running_job(self):
+        h = Harness()
+        self.addCleanup(h.agent.close)
+        h.agent.poll_once()
+        job_id = h.agent.submit(b'{"verb":"up"}')["job_id"]
+        h.agent._run_rig = status_run_rig({**STATUS_JSON, "vehicle_id": 2})
+        self.assertFalse(h.agent.poll_once())
+        self.assertFalse(h.agent.supervise_once())
+        self.assertEqual(h.runner.stopped, [])
+        self.assertTrue(h.agent.cancel(job_id)["ok"])
+        self.assertFalse(h.agent.supervise_once())
+        self.assertTrue(h.agent.supervise_once())
+        self.assertEqual(h.store.load(job_id).state, "cancelled")
+        self.assertFalse(h.agent.submit(b'{"verb":"up"}')["ok"])
+
     def _succeeding_runner(self, h):
         def on_spawn(job):
             rig = scripted_run_rig(lambda a: result(a, stderr="==> lidar [ouster]: standby\nrig: done\n"))

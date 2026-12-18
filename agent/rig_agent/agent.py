@@ -88,6 +88,7 @@ class RigAgent:
         self.base: Optional[str] = None
         self.vehicle: Optional[str] = None
         self.vehicle_id: Optional[str] = None
+        self._identity_error: Optional[str] = None
         self.rig_version: Optional[str] = None
         self.self_instance: Optional[str] = None
         self.state: Optional[dict] = None
@@ -171,6 +172,9 @@ class RigAgent:
     def poll_once(self) -> bool:
         """One `rig status --format json`; rebuild + publish the snapshot; advertise once possible."""
         now = self._clock()
+        if self._identity_error:
+            self._maybe_publish_state(now)
+            return False
         try:
             res = self._run_rig(self.cfg, ["status", "--format", "json"], STATUS_TIMEOUT_S)
         except Exception as e:   # noqa: BLE001
@@ -180,8 +184,10 @@ class RigAgent:
             if res.ok:
                 try:
                     doc = parse_status_json(res.stdout)
+                    if not self._adopt_identity(doc):
+                        self._maybe_publish_state(now)
+                        return False
                     self._status, self._status_error, self._status_at = doc, None, now
-                    self._adopt_identity(doc)
                 except StatusError as e:
                     self._status_error = f"rig status: {e}"
             elif res.timed_out:
@@ -199,16 +205,24 @@ class RigAgent:
         self._maybe_publish_state(now)
         return self._status_error is None
 
-    def _adopt_identity(self, doc) -> None:
+    def _adopt_identity(self, doc) -> bool:
         if self.base is None:
             self.vehicle, self.vehicle_id = doc.vehicle, doc.vehicle_id
             self.base = keys.key_base(doc.vehicle_id)
             self._runner = self._runner_factory(self.cfg, doc.vehicle_id)
             log.info("deployment %s (vehicle_id %s) → %s", doc.vehicle, doc.vehicle_id, self.base)
         elif doc.vehicle_id != self.vehicle_id:
-            log.warning("vehicle_id changed %s → %s; keeping %s (restart the agent to re-key)",
-                        self.vehicle_id, doc.vehicle_id, self.base)
+            # Queryables and the runner belong to the original vehicle. Freeze its last
+            # snapshot and block new work until restart, without abandoning running jobs.
+            with self._lock:
+                self._identity_error = (f"vehicle_id changed from {self.vehicle_id} to {doc.vehicle_id}. "
+                                        "Verify the deployment identity and restart the agent.")
+                if self.state is not None:
+                    self.state = {**self.state, "ok": False, "error": self._identity_error}
+            log.error("%s", self._identity_error)
+            return False
         self.vehicle = doc.vehicle
+        return True
 
     def _read_tree(self) -> None:
         try:
@@ -219,6 +233,8 @@ class RigAgent:
             self._tree_error = str(e)
 
     def _refresh_registry(self, force: bool = False) -> bool:
+        if self._identity_error:
+            return False
         data = self.cfg.data_dir
         if data is None:
             self._open_run, self._registry_problem = None, None
@@ -255,7 +271,8 @@ class RigAgent:
                                  error=self._status_error or self._tree_error, rig_version=self.rig_version,
                                  run=run, registry=registry, stacks=stacks)
         with self._lock:
-            self.state = state
+            if not self._identity_error:  # the registry watcher can race a status poll
+                self.state = state
 
     def _job_doc(self) -> Optional[dict]:
         with self._lock:
@@ -302,7 +319,7 @@ class RigAgent:
             except Exception:   # noqa: BLE001
                 log.exception("status poll failed")
             wait = max(1.0, self.cfg.poll_s - (self._clock() - t0))
-            self._poll_now.wait(wait)
+            self._poll_now.wait(min(wait, threading.TIMEOUT_MAX))  # wall clock can move backward
             self._poll_now.clear()
 
     def _watch_loop(self) -> None:
@@ -412,33 +429,45 @@ class RigAgent:
     def _on_query_state(self, query) -> None:
         self._reply(query, self.state_doc())
 
-    def _on_query_runs(self, query) -> None:
+    def _reject_changed_vehicle(self, query) -> bool:
+        if not self._identity_error:
+            return False
+        self._reply(query, {"schema_version": snap.SCHEMA_VERSION, "ok": False, "error": self._identity_error})
+        return True
+
+    def _vehicle_read(self, query, read, *args, error_prefix="") -> None:
+        # An identity change can race filesystem or Docker I/O. Discard late results under the
+        # original key without holding the agent lock across the read or delaying supervision.
+        if self._reject_changed_vehicle(query):
+            return
         try:
-            self._reply(query, self.runs_doc())
+            doc = read(*args)
         except Exception as e:   # noqa: BLE001
-            self._reply(query, {"schema_version": snap.SCHEMA_VERSION, "ok": False, "error": f"registry read failed: {e}"})
+            doc = {"schema_version": snap.SCHEMA_VERSION, "ok": False, "error": f"{error_prefix}{e}"}
+        if not self._reject_changed_vehicle(query):
+            self._reply(query, doc)
+
+    def _on_query_runs(self, query) -> None:
+        self._vehicle_read(query, self.runs_doc, error_prefix="registry read failed: ")
 
     def _on_query_run(self, query) -> None:
         run_id = keys.parse_run_key(self.base or "", str(getattr(query, "key_expr", "")))
-        try:
-            self._reply(query, self.run_doc(run_id))
-        except Exception as e:   # noqa: BLE001
-            self._reply(query, {"schema_version": snap.SCHEMA_VERSION, "ok": False, "error": f"registry read failed: {e}"})
+        self._vehicle_read(query, self.run_doc, run_id, error_prefix="registry read failed: ")
 
     def _on_query_jobs(self, query) -> None:
         self._reply(query, self.jobs_doc())
 
     def _docker_query(self, query, fn, *args) -> None:
         # No unbounded queue: logs must neither occupy Zenoh callbacks nor delay rig jobs/status.
+        if self._reject_changed_vehicle(query):
+            return
         if self._closed or not self._docker_slots.acquire(blocking=False):
             self._reply(query, {"ok": False, "error": "Docker log reader busy; retry shortly"})
             return
 
         def work():
             try:
-                self._reply(query, fn(*args))
-            except Exception as e:  # noqa: BLE001 — every Docker failure answers the query
-                self._reply(query, {"ok": False, "error": str(e)})
+                self._vehicle_read(query, fn, *args)
             finally:
                 self._docker_slots.release()
 
@@ -530,6 +559,8 @@ class RigAgent:
         if err:
             return {"ok": False, "error": err}
         with self._lock:
+            if self._identity_error:
+                return {"ok": False, "error": self._identity_error}
             if not self._recovered:
                 return {"ok": False, "error": f"job recovery pending: {self._recovery_error or 'checking runners'}"}
             running = self.current_job if self.current_job is not None and not self.current_job.terminal else None
@@ -557,7 +588,10 @@ class RigAgent:
             if job is None or job.job_id != job_id or job.terminal:
                 return
             self._starting_job_id = job_id
+            identity_error = self._identity_error
         try:
+            if identity_error:
+                raise RuntimeError(identity_error)
             info = self._runner.spawn(job)
         except RunnerStartUncertain as e:
             # The detached container may already be executing the verb. Keep the slot reserved

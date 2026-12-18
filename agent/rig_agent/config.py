@@ -2,7 +2,9 @@
 contract, deploy/docker-compose.rig-agent.yml). Pure: no I/O beyond reading env."""
 from __future__ import annotations
 
+import math
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Optional
@@ -28,12 +30,6 @@ def split_endpoints(raw: Optional[str], default: Optional[str]) -> tuple:
     if raw is None:
         raw = default or ""
     return tuple(e.strip() for e in str(raw).split(",") if e.strip())
-
-
-def parse_bool(raw: Optional[str], default: bool) -> bool:
-    if raw is None or raw.strip() == "":
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 @dataclass(frozen=True)
@@ -73,6 +69,8 @@ class AgentConfig:
             poll_s = float(e.get("RIG_AGENT_POLL_S") or DEFAULT_POLL_S)
         except ValueError:
             raise ConfigError(f"RIG_AGENT_POLL_S is not a number: {e.get('RIG_AGENT_POLL_S')!r}")
+        if not math.isfinite(poll_s) or poll_s > threading.TIMEOUT_MAX:
+            raise ConfigError(f"RIG_AGENT_POLL_S must be finite and at most {threading.TIMEOUT_MAX} seconds")
         state_raw = (e.get("RIG_AGENT_STATE_DIR") or "").strip()
         return cls(
             root=root,
@@ -83,7 +81,7 @@ class AgentConfig:
             connect=split_endpoints(e.get("ZENOH_CONNECT"), DEFAULT_CONNECT),
             listen=split_endpoints(e.get("ZENOH_LISTEN"), None),
             poll_s=max(MIN_POLL_S, poll_s),
-            actuate=parse_bool(e.get("RIG_AGENT_ACTUATE"), True),
+            actuate=(e.get("RIG_AGENT_ACTUATE") or "").strip().lower() in ("1", "true", "yes", "on"),
             runner=runner,
             image=(e.get("RIG_AGENT_IMAGE") or "").strip() or DEFAULT_IMAGE,
             project=(e.get("RIG_AGENT_PROJECT") or "").strip() or None,

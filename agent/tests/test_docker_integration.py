@@ -31,7 +31,7 @@ class DockerIntegrationTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.vehicle_id = "test-" + uuid.uuid4().hex
-        self.cfg = make_config(self.root, RIG_AGENT_RUNNER="docker", RIG_AGENT_IMAGE=IMAGE)
+        self.cfg = make_config(self.root, RIG_AGENT_RUNNER="docker", RIG_AGENT_IMAGE=IMAGE, RIG_AGENT_ACTUATE="1")
         (self.cfg.state_dir / "home").mkdir(parents=True)
         (self.root / "rig_cli" / "__main__.py").write_text(
             "import sys,time\nfrom pathlib import Path\n"
@@ -142,7 +142,7 @@ class DockerIntegrationTests(unittest.TestCase):
             "infra: []\nsensors: []\nautonomy: []\n")
         (self.root / "services.yaml").write_text("services: {}\n")
         (self.root / "vehicle.local.yaml").write_text(f"data_dir: {self.cfg.data_dir}\n")
-        self.cfg = make_config(self.root, RIG_AGENT_RUNNER="docker", RIG_AGENT_IMAGE=IMAGE,
+        self.cfg = make_config(self.root, RIG_AGENT_RUNNER="docker", RIG_AGENT_IMAGE=IMAGE, RIG_AGENT_ACTUATE="1",
                                RIG_VEHICLE_LOCAL=self.root / "vehicle.local.yaml",
                                RIG_VEHICLE_LOCAL_HOST=self.root / "vehicle.local.yaml")
         agent = self.agent(real_rig=True)

@@ -4,7 +4,8 @@ The vehicle-side producer of the rig-over-Zenoh contract in [docs/RIG_AGENT.md](
 polls `rig status --format json`, mirrors the run registry, and runs a whitelisted set of rig verbs as
 detached jobs. Ships as an optional compose service (`deploy/docker-compose.rig-agent.yml`,
 applied by `dash-up` for Rig/Logs tabs or Rig widgets, with explicit `rig_agent: true/false` overrides);
-nothing in it is dashboard-specific. Dashboard-launched agents are read-only unless `rig_actuate: true`.
+nothing in it is dashboard-specific. Both launch modes default to read-only. To enable jobs,
+set `rig_actuate: true` in the dashboard config or `RIG_AGENT_ACTUATE=1` for standalone use.
 
 ```
 rig_agent/
@@ -30,7 +31,7 @@ tests/          stdlib unittest; the pure modules import with no zenoh binding a
 ```sh
 cd agent && python3 -m unittest discover -s tests -v                  # tests (needs pyyaml only)
 
-# bench: natively, against a dev tree, jobs as child processes, talking to a vehicle's router
+# Read-only bench against a dev tree. Only set RIG_AGENT_ACTUATE=1 on an isolated test network.
 pip install -r requirements.txt
 RIG_ROOT=/path/to/bringup RIG_AGENT_RUNNER=subprocess ZENOH_CONNECT=tcp/<vehicle>:7447 \
   python3 -m rig_agent serve
@@ -54,6 +55,10 @@ Job supervision preserves active work when Docker cannot answer. Recovery retrie
 new commands; a lost launch reply is reconciled without rerunning the verb. Cleanup never force-removes
 runners. Cancellation is acknowledged immediately and performed by supervision, including retries
 after a failed stop. Read-only mode refuses both submit and cancel.
+
+If a status poll reports a different `vehicle_id`, the agent marks its last snapshot as unhealthy
+and blocks new and queued jobs. It keeps supervising jobs that already started. Verify the deployment
+identity and restart the agent to bind it to the correct vehicle.
 
 For the opt-in Docker bench, build an image containing the current code, then run from `agent/`:
 
@@ -81,7 +86,7 @@ rig CLI along with the agent image to include this fix.
 | `RIG_VEHICLE_LOCAL` / `RIG_VEHICLE_LOCAL_HOST` | machine identity file inside the container / on the host | `/etc/rig/vehicle.local.yaml` / unset |
 | `ZENOH_CONNECT` / `ZENOH_LISTEN` | endpoints (comma-separated; empty `ZENOH_CONNECT` = scout only) | `tcp/localhost:7447` / none |
 | `RIG_AGENT_POLL_S` | `rig status` cadence | 10 |
-| `RIG_AGENT_ACTUATE` | `0` = read-only agent (submit and cancel refused) | 1 |
+| `RIG_AGENT_ACTUATE` | `1`, `true`, `yes` or `on` enables jobs. Other values keep the agent read-only. | 0 |
 | `RIG_AGENT_RUNNER` | `docker` (detached sibling container) or `subprocess` (bench) | docker |
 | `RIG_AGENT_IMAGE` | the image `docker run` uses for jobs (the agent's own) | `dashboard-rig-agent:local` |
 | `RIG_AGENT_PROJECT` | the compose project hosting the agent → the `self` row | unset |

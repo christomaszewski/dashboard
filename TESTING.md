@@ -294,7 +294,8 @@ Contract: [docs/RIG_AGENT.md](docs/RIG_AGENT.md). Producer: `agent/` (`dashboard
 via `rig_agent: true`). Unit tests: `cd agent && python3 -m unittest -v` (no binding, no docker) and
 the `app/src/rig/*.test.ts` vitest files.
 
-**Bench (verified 2026-09-02 on the Mac, no vehicle):** run the agent natively against a dev tree with
+**Isolated bench only.** The example explicitly enables jobs. Disconnect from the vehicle mesh
+and use a disposable dev tree. Run the agent natively against that tree with
 jobs as child processes and let it stand in for the router (`ZENOH_LISTEN`); a scratch
 `vehicle.local.yaml` supplies a scratch `data_dir` through `RIG_VEHICLE_LOCAL` so nothing in the tree
 changes:
@@ -303,7 +304,7 @@ python3 -m venv /tmp/rig-venv && /tmp/rig-venv/bin/pip install -r agent/requirem
 mkdir -p /tmp/rig-data && echo "data_dir: /tmp/rig-data" > /tmp/vehicle.local.yaml
 cd agent && RIG_ROOT=~/ws/bringup RIG_MOUNT=~/ws RIG_DATA_DIR=/tmp/rig-data \
   RIG_VEHICLE_LOCAL=/tmp/vehicle.local.yaml RIG_AGENT_STATE_DIR=/tmp/rig-agent-state \
-  RIG_AGENT_RUNNER=subprocess ZENOH_CONNECT="" ZENOH_LISTEN=tcp/0.0.0.0:7447 \
+  RIG_AGENT_RUNNER=subprocess RIG_AGENT_ACTUATE=1 ZENOH_CONNECT="" ZENOH_LISTEN=tcp/0.0.0.0:7447 \
   /tmp/rig-venv/bin/python -m rig_agent serve
 ```
 A consumer written from the doc's recipe (`liveliness().get("fleet/*/rig")`, `get` of the

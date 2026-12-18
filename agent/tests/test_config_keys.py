@@ -1,3 +1,4 @@
+import threading
 import unittest
 from pathlib import Path
 
@@ -22,11 +23,26 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.connect, ("tcp/localhost:7447",))
         self.assertEqual(cfg.listen, ())
         self.assertEqual(cfg.poll_s, 10.0)
-        self.assertTrue(cfg.actuate)
+        self.assertFalse(cfg.actuate)
         self.assertEqual(cfg.runner, "docker")
         self.assertEqual(cfg.state_dir, Path("/srv/tree/var/dashboard-rig-agent"))
         self.assertEqual(str(cfg.vehicle_local), "/etc/rig/vehicle.local.yaml")
         self.assertIsNone(cfg.project)
+
+    def test_actuation_requires_explicit_opt_in(self):
+        for value in ("", "   ", "0", "false", "off", "no", "treu", "2", "disabled", "falsee"):
+            with self.subTest(value=value):
+                self.assertFalse(AgentConfig.from_env({"RIG_ROOT": "/srv/tree", "RIG_AGENT_ACTUATE": value}).actuate)
+        for value in ("1", "true", "YES", " on "):
+            with self.subTest(value=value):
+                self.assertTrue(AgentConfig.from_env({"RIG_ROOT": "/srv/tree", "RIG_AGENT_ACTUATE": value}).actuate)
+
+    def test_poller_requires_a_finite_wait_within_the_threading_limit(self):
+        for value in ("nan", "inf", "-inf", "1e500", str(threading.TIMEOUT_MAX + 1)):
+            with self.subTest(value=value), self.assertRaisesRegex(ConfigError, "RIG_AGENT_POLL_S"):
+                AgentConfig.from_env({"RIG_ROOT": "/srv/tree", "RIG_AGENT_POLL_S": value})
+        cfg = AgentConfig.from_env({"RIG_ROOT": "/srv/tree", "RIG_AGENT_POLL_S": str(threading.TIMEOUT_MAX)})
+        self.assertEqual(cfg.poll_s, threading.TIMEOUT_MAX)
 
     def test_overrides_and_validation(self):
         cfg = AgentConfig.from_env({
