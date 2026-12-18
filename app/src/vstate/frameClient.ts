@@ -4,10 +4,15 @@
 // request until it has a frame newer than the one shown, so an idle camera costs a heartbeat.
 import { TransportError } from "../transport/reconnecting";
 import type { Transport } from "../transport/types";
-import { FRAME_LIMITS, decodeFrameReply, type FrameFormat, type FrameHeader } from "./frames";
+import type { TopicEntry } from "../ros/graph";
+import { FRAME_LIMITS, IMAGE_TYPES, decodeFrameReply, type FrameFormat, type FrameHeader, type FrameRequest } from "./frames";
 import { VSTATE_VERSION, stateKeys } from "./protocol";
 
 export interface FrameOptions {
+  /** An explicit selection scopes the server query. "Auto" still requires a unique match there. */
+  domainId?: number;
+  /** The unique image seen in the browser's publisher graph, when known. */
+  expected?: Pick<TopicEntry, "domainId" | "typeName" | "typeHash">;
   maxHz: number;
   maxWidth: number;
   quality: number;
@@ -21,6 +26,8 @@ export interface FrameUpdate {
   header?: FrameHeader;
   /** A new encoded frame (with header.mime). Absent = keep showing the last one. */
   image?: Uint8Array;
+  /** A mismatched source must never retain an image under the current selection. */
+  clear?: boolean;
   /** The vehicle or the request failed; the last frame stays up. */
   error?: string;
   /** The link is down (reconnecting); the last frame stays up, no error. */
@@ -77,12 +84,13 @@ export class FrameFetcher {
   }
 
   /** The request for the current level (exported for tests and the widget's detail line). */
-  request(): { v: 1; topic: string; since: number; epoch: string; max_width: number; quality: number; format: FrameFormat; normalize: boolean } {
+  request(): FrameRequest {
     const o = this.opts.options;
     const step = LEVELS[this.level];
     return {
       v: VSTATE_VERSION,
       topic: this.opts.topic,
+      domain_id: o.domainId,
       since: this.since,
       epoch: this.epoch,
       max_width: Math.max(FRAME_LIMITS.minWidth, Math.round(o.maxWidth * step.scale)),
@@ -90,6 +98,19 @@ export class FrameFetcher {
       format: o.format,
       normalize: o.normalize,
     };
+  }
+
+  private sourceError(header: FrameHeader): string | undefined {
+    const { domainId, expected } = this.opts.options;
+    // Older vehicles ignore domain_id. Never trust the request alone, even when it was explicit.
+    if (header.v !== VSTATE_VERSION || !Number.isInteger(header.d) || !IMAGE_TYPES.some((name) => name === header.t))
+      return "Vehicle did not identify the image source.";
+    if ((domainId !== undefined && header.d !== domainId) || (expected && header.d !== expected.domainId))
+      return "Vehicle returned an image from a different ROS domain.";
+    if (expected && (header.t !== expected.typeName || (header.type_hash !== undefined && header.type_hash !== expected.typeHash)))
+      return "Vehicle returned a different image schema.";
+    // A legacy reply lacks a hash. Require an independently discovered, unambiguous source.
+    if (!header.type_hash && !expected) return "Cannot verify the image source. Waiting for ROS discovery or an updated dashboard-state.";
   }
 
   private async run(): Promise<void> {
@@ -112,12 +133,21 @@ export class FrameFetcher {
         this.unansweredSince = null;
         const elapsed = this.now() - started;
         const linkMs = Math.max(0, elapsed - (header.held ?? 0));
-        this.epoch = header.epoch;
-        if (image) {
+        const mismatch = image || header.t !== undefined ? this.sourceError(header) : undefined;
+        if (mismatch) {
+          this.epoch = "";
+          this.since = 0;
+          this.opts.onUpdate({ clear: true, error: mismatch, level: this.level });
+        } else if (image) {
+          this.epoch = header.epoch;
           this.since = header.seq;
           this.adapt(linkMs, interval);
+          this.opts.onUpdate({ header, image, error: header.e, level: this.level, linkMs });
+        } else {
+          // The cursor identifies the displayed pixels. A heartbeat after a restart cannot
+          // move it into the new epoch or a reused sequence number could hide the first frame.
+          this.opts.onUpdate({ header, error: header.e, level: this.level });
         }
-        this.opts.onUpdate({ header, image, error: header.e, level: this.level, linkMs: image ? linkMs : undefined });
         backoff = 1000;
         await this.sleep(Math.max(0, interval - elapsed));
       } catch (e) {

@@ -23,7 +23,7 @@ export interface VehicleFrame {
 export function useVehicleFrame(topic: string | undefined, options: FrameOptions, active: boolean): VehicleFrame {
   const { frames, error: setupError } = useVehicleState();
   const [state, setState] = useState<VehicleFrame>({ level: 0 });
-  const { maxHz, maxWidth, quality, format, normalize, adaptive } = options;
+  const { domainId, expected, maxHz, maxWidth, quality, format, normalize, adaptive } = options;
 
   useEffect(() => {
     if (!frames || !topic || !active) return;
@@ -32,24 +32,41 @@ export function useVehicleFrame(topic: string | undefined, options: FrameOptions
       transport: frames.transport,
       base: frames.base,
       topic,
-      options: { maxHz, maxWidth, quality, format, normalize, adaptive },
+      options: { domainId, expected, maxHz, maxWidth, quality, format, normalize, adaptive },
       onUpdate: (u) => {
+        if (u.clear) {
+          if (url) URL.revokeObjectURL(url);
+          url = undefined;
+          setState({ level: u.level, error: u.error });
+          return;
+        }
         let next: string | undefined;
         if (u.image && u.header?.mime) {
           next = URL.createObjectURL(new Blob([u.image as BlobPart], { type: u.header.mime }));
           if (url) URL.revokeObjectURL(url);
           url = next;
         }
-        setState((old) => ({
-          url: next ?? old.url,
-          header: u.header ?? old.header,
-          receivedAt: next ? Date.now() : old.receivedAt,
-          bytes: u.image ? u.image.length : old.bytes,
-          linkMs: u.linkMs ?? old.linkMs,
-          level: u.level,
-          error: u.link ? old.error : u.error,
-          link: u.link,
-        }));
+        const receivedAt = next ? Date.now() : undefined;
+        setState((old) => {
+          let header = u.header ?? old.header;
+          if (!next && old.url && old.header && u.header) {
+            // Only new pixels replace their age, dimensions and capture stamp. A heartbeat can
+            // confirm the same image is still current or mark it stale, never make it younger.
+            const same = u.header.epoch === old.header.epoch && u.header.seq === old.header.seq &&
+              u.header.d === old.header.d && u.header.t === old.header.t && u.header.type_hash === old.header.type_hash;
+            header = { ...old.header, s: same ? u.header.s : 1, hz: u.header.hz };
+          }
+          return {
+            url: next ?? old.url,
+            header,
+            receivedAt: receivedAt ?? old.receivedAt,
+            bytes: u.image ? u.image.length : old.bytes,
+            linkMs: u.linkMs ?? old.linkMs,
+            level: u.level,
+            error: u.link ? old.error : u.error,
+            link: u.link,
+          };
+        });
       },
     });
     fetcher.start();
@@ -58,7 +75,8 @@ export function useVehicleFrame(topic: string | undefined, options: FrameOptions
       if (url) URL.revokeObjectURL(url);
       setState({ level: 0 });
     };
-  }, [frames, topic, active, maxHz, maxWidth, quality, format, normalize, adaptive]);
+  }, [frames, topic, active, domainId, expected?.domainId, expected?.typeName, expected?.typeHash,
+    maxHz, maxWidth, quality, format, normalize, adaptive]);
 
   return frames ? state : { ...state, unavailable: setupError ?? "vehicle state is starting…" };
 }

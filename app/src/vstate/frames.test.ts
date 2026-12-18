@@ -61,6 +61,74 @@ describe("FrameServer", () => {
     await vi.advanceTimersByTimeAsync(ms);
   };
 
+  it("keeps same-name images separate and requires one advertised source in the requested domain", async () => {
+    const multi = buildGraph([CAM, CAM.replace("/0/", "/3/")]);
+    server.setGraph(multi);
+    publish(1);
+    messages.set(2, image(2));
+    store.emit(multi.topics.find((entry) => entry.domainId === 3)!.dataKeyexpr, { raw: new Uint8Array([2]) });
+    const ambiguous = await ask();
+    expect(ambiguous.image).toBeUndefined();
+    expect(ambiguous.header.e).toMatch(/ambiguous/i);
+    expect((await ask({ domain_id: 2 })).header.t).toBeUndefined();
+    expect(store.acquired).toEqual([]);
+    expect((await ask({ domain_id: 3 })).header).toMatchObject({ d: 3, stamp: 1_002_500, type_hash: "RIHS01_cc" });
+    expect((await ask({ domain_id: 0 })).header).toMatchObject({ d: 0, stamp: 1_001_500 });
+    expect(server.stats().topics).toBe(2);
+    await expect(ask({ domain_id: -1 })).rejects.toThrow(/domain_id/);
+    await expect(ask({ domain_id: "0" })).rejects.toThrow(/domain_id/);
+    server.setGraph(buildGraph([CAM, CAM.replace("/0/", "/3/").replace("/MP/", "/MS/")]));
+    expect((await ask()).header).toMatchObject({ d: 0, stamp: 1_001_500 });
+    expect(server.stats().topics).toBe(1);
+    expect(encodes).toHaveLength(2); // auto and explicit domain share the same source
+  });
+
+  it("rejects conflicting image schemas even with a domain and discards work if selection changes mid-encode", async () => {
+    const conflict = buildGraph([CAM, CAM.replace("RIHS01_cc", "RIHS01_other")]);
+    const encode = encoder.encode;
+    encoder.encode = async (...args) => {
+      server.setGraph(conflict);
+      return encode(...args);
+    };
+    publish(1);
+    const result = await ask({ domain_id: 0 });
+    expect(result.header.e).toMatch(/ambiguous/i);
+    expect(result.image).toBeUndefined();
+    expect((await ask({ domain_id: 0 })).header.e).toMatch(/ambiguous/i);
+    expect(encodes).toHaveLength(1);
+  });
+
+  it("keeps the encoded frame's age and staleness when another sample arrives during encoding", async () => {
+    const encode = encoder.encode;
+    encoder.encode = async (...args) => {
+      const out = await encode(...args);
+      t += 5500;
+      publish(2);
+      return out;
+    };
+    publish(1);
+    expect((await ask()).header).toMatchObject({ seq: 1, age: 5500, s: 1, stamp: 1_001_500 });
+  });
+
+  it("reports the original sample age when the store already holds raw bytes", async () => {
+    messages.set(1, image(1));
+    store.emit(camKey, { raw: new Uint8Array([1]), lastAt: 100 });
+    t = 6250;
+    expect((await ask()).header).toMatchObject({ age: 6150, s: 1 });
+  });
+
+  it("drops an unadvertised source during a hold and never reuses its sequence on rebind", async () => {
+    publish(1);
+    expect((await ask()).header.seq).toBe(1);
+    const waiting = ask({ since: 1, epoch: "e1" });
+    server.setGraph(buildGraph([]));
+    expect((await waiting).header.t).toBeUndefined();
+    expect(store.live(camKey)).toBe(0);
+    publish(2);
+    server.setGraph(graph);
+    expect((await ask({ since: 1, epoch: "e1" })).header).toMatchObject({ seq: 2, stamp: 1_002_500 });
+  });
+
   it("subscribes raw only, waits for the first frame, then sends it encoded with its stamp and source size", async () => {
     const pending = ask({ max_width: 320, quality: 50 });
     await advance(100);

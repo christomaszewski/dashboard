@@ -17,8 +17,9 @@ export const serviceQuery = (name: string) => `@ros2_lv/*/*/*/*/SS/*/*/*/${mangl
 export const serviceLeafQuery = (leaf: string) => `@ros2_lv/*/*/*/*/SS/*/*/*/$*%${mangle(leaf)}/**`;
 /** Every service under one node base (`/bag_logger/rosbag2_recorder` → its pause, is_paused, …). */
 export const servicePrefixQuery = (base: string) => `@ros2_lv/*/*/*/*/SS/*/*/*/${mangle(base)}%$*/**`;
+const PUBLISHER_PREFIX = "@ros2_lv/*/*/*/*/MP/*/*/*/*/";
 /** Publishers of every topic of one DDS type (`sensor_msgs::msg::dds_::Image_`). */
-export const publisherTypeQuery = (ddsType: string) => `@ros2_lv/*/*/*/*/MP/*/*/*/*/${ddsType}/**`;
+export const publisherTypeQuery = (ddsType: string) => `${PUBLISHER_PREFIX}${ddsType}/**`;
 
 const REFRESH_MS = 15_000;
 
@@ -27,19 +28,28 @@ const REFRESH_MS = 15_000;
  * each server's node, so its `~/get_type_description` is known (vendor service types).
  */
 export function useLivelinessGraph(queries: readonly string[] | null, opts: { withServerNodes?: boolean } = {}): RosGraph {
-  const { transport, status } = useTransportContext();
+  const { transport, status, locator } = useTransportContext();
   const active = useTabActive();
-  const [graph, setGraph] = useState<RosGraph>(EMPTY_GRAPH);
   const key = queries ? JSON.stringify(queries) : null;
   const withServerNodes = opts.withServerNodes ?? false;
+  const source = useMemo(() => ({ key, transport, locator, withServerNodes }), [key, transport, locator, withServerNodes]);
+  const [snapshot, setSnapshot] = useState<{ source: typeof source; graph: RosGraph }>();
 
   useEffect(() => {
+    const { key, transport, withServerNodes } = source;
     if (!key || !transport || !active || status !== "connected") return;
     const patterns = JSON.parse(key) as string[];
+    const publishersOnly = patterns.every((q) => q.startsWith(PUBLISHER_PREFIX));
     let cancelled = false;
+    let latest = 0;
     const run = async () => {
+      const request = ++latest;
       const tokens = new Set<string>();
       const results = await Promise.allSettled(patterns.map((q) => transport.liveliness.get(q)));
+      if (cancelled || request !== latest) return;
+      // A partial publisher refresh can hide an image or make an ambiguous source look unique.
+      // Keep the last complete publisher graph. Service controls still require fresh results.
+      if (publishersOnly && results.some((r) => r.status === "rejected")) return;
       for (const r of results) if (r.status === "fulfilled") for (const t of r.value) tokens.add(t);
       if (withServerNodes) {
         const nodes = new Set<string>();
@@ -47,7 +57,7 @@ export function useLivelinessGraph(queries: readonly string[] | null, opts: { wi
         const more = await Promise.allSettled([...nodes].map((q) => transport.liveliness.get(q)));
         for (const r of more) if (r.status === "fulfilled") for (const t of r.value) tokens.add(t);
       }
-      if (!cancelled) setGraph(buildGraph(tokens));
+      if (!cancelled && request === latest) setSnapshot({ source, graph: buildGraph(tokens) });
     };
     void run();
     const timer = setInterval(() => void run(), REFRESH_MS);
@@ -55,9 +65,9 @@ export function useLivelinessGraph(queries: readonly string[] | null, opts: { wi
       cancelled = true;
       clearInterval(timer);
     };
-  }, [key, transport, active, status, withServerNodes]);
+  }, [source, active, status]);
 
-  return useMemo(() => (key ? graph : EMPTY_GRAPH), [key, graph]);
+  return snapshot?.source === source ? snapshot.graph : EMPTY_GRAPH;
 }
 
 /**

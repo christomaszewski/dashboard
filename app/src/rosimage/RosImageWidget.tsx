@@ -103,11 +103,12 @@ function ImageView({ topic, name, normalize, staleAfterS, active }: {
 }
 
 /** Frames the vehicle downscales and compresses for the link (docs/VEHICLE_STATE.md, "Images"). */
-function VehicleImageView({ widget, name, normalize, active }: {
-  widget: RosImageWidgetConfig; name: string; normalize: boolean; active: boolean;
+function VehicleImageView({ widget, name, domain, selected, normalize, active }: {
+  widget: RosImageWidgetConfig; name: string; domain?: number; selected?: TopicEntry; normalize: boolean; active: boolean;
 }) {
   const { status } = useTransportContext();
   const frame = useVehicleFrame(name, {
+    domainId: domain, expected: selected,
     maxHz: widget.max_hz, maxWidth: widget.max_width, quality: widget.quality, format: widget.format, normalize,
   }, active);
   const now = useNow();
@@ -171,16 +172,17 @@ function ImageWidget({ widget }: { widget: RosImageWidgetConfig }) {
       <label>Image <select aria-label={`Image topic for ${label}`} value={name} onChange={(e) => setName(e.target.value)}>
         {names.map((n) => <option key={n} value={n}>{n}</option>)}
       </select></label>
-      {!onVehicle && (domains.length > 1 || widget.domain_id !== undefined) && <label>Domain <select aria-label={`ROS domain for ${label}`}
+      {(domains.length > 1 || domain !== undefined || widget.domain_id !== undefined) && <label>Domain <select aria-label={`ROS domain for ${label}`}
         value={domain ?? ""} onChange={(e) => setDomain(e.target.value === "" ? undefined : Number(e.target.value))}>
         <option value="">Auto</option>{domains.map((d) => <option key={d} value={d}>{d}</option>)}
       </select></label>}
       <label><input type="checkbox" checked={normalize} onChange={(e) => setNormalize(e.target.checked)} /> Auto contrast</label>
     </div>
-    {!onVehicle && ambiguous && <p className="warn-box">{domain === undefined && domains.length > 1 ? "Choose a ROS domain for this image topic." : "Multiple image schemas are advertised for this topic in the same domain."}</p>}
+    {ambiguous && <p className="warn-box">{domain === undefined && domains.length > 1 ? "Choose a ROS domain for this image topic." : "Multiple image schemas are advertised for this topic in the same domain."}</p>}
     {!selected && wrongTypes.length > 0 && <p className="error-box" role="alert">Expected {ROS_IMAGE_TYPE} or {ROS_COMPRESSED_IMAGE_TYPE}; this topic advertises {wrongTypes.map((t) => t.typeName).join(", ")}.</p>}
     {onVehicle
-      ? <VehicleImageView key={name} widget={widget} name={name} normalize={normalize} active={active && wrongTypes.length === 0} />
+      ? <VehicleImageView key={`${name}:${domain ?? "auto"}:${selected?.dataKeyexpr ?? ""}`} widget={widget}
+          name={name} domain={domain} selected={selected} normalize={normalize} active={active && !ambiguous && wrongTypes.length === 0} />
       : <ImageView key={`${name}:${domain ?? "auto"}`} topic={selected} name={name}
           active={active && !ambiguous} normalize={normalize} staleAfterS={widget.stale_after_s} />}
   </div>;

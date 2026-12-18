@@ -30,6 +30,8 @@ export type FrameFormat = "jpeg" | "webp";
 export interface FrameRequest {
   v: typeof VSTATE_VERSION;
   topic: string;
+  /** Omitted means the name must identify a single image publisher schema across domains. */
+  domain_id?: number;
   /** The frame number the caller already shows (with `epoch`): reply only with a newer one. */
   since?: number;
   epoch?: string;
@@ -48,6 +50,8 @@ export interface FrameHeader {
   /** Type name; absent = the topic is not advertised as an image on the vehicle. */
   t?: string;
   d?: number;
+  /** ROS schema identity, absent on older dashboard-state versions. */
+  type_hash?: string;
   /** The encoded frame: size, media type. */
   w?: number;
   h?: number;
@@ -95,7 +99,7 @@ const int = (v: unknown, lo: number, hi: number, name: string): number | undefin
   return v;
 };
 
-export function validateFrameRequest(raw: unknown): Required<Pick<FrameRequest, "topic" | "max_width" | "quality" | "format" | "normalize">> & Pick<FrameRequest, "since" | "epoch"> {
+export function validateFrameRequest(raw: unknown): Required<Pick<FrameRequest, "topic" | "max_width" | "quality" | "format" | "normalize">> & Pick<FrameRequest, "since" | "epoch" | "domain_id"> {
   if (typeof raw !== "object" || raw === null) throw new Error("frame request must be an object");
   const r = raw as Record<string, unknown>;
   if (r.v !== VSTATE_VERSION) throw new Error(`frame request version must be ${VSTATE_VERSION}`);
@@ -106,6 +110,7 @@ export function validateFrameRequest(raw: unknown): Required<Pick<FrameRequest, 
   if (r.normalize !== undefined && typeof r.normalize !== "boolean") throw new Error("frame.normalize must be a boolean");
   return {
     topic: r.topic,
+    domain_id: int(r.domain_id, 0, 0xffffffff, "domain_id"),
     since,
     epoch: r.epoch as string | undefined,
     max_width: int(r.max_width, FRAME_LIMITS.minWidth, FRAME_LIMITS.maxWidth, "max_width") ?? 640,
@@ -181,8 +186,7 @@ export interface FrameServerOptions {
 }
 
 interface FrameTopic {
-  topic: string;
-  entry?: TopicEntry;
+  entry: TopicEntry;
   handle?: TopicHandle;
   unlisten?: () => void;
   decoder?: Promise<Decoder>;
@@ -207,6 +211,8 @@ export class FrameServer {
   private readonly staleMs: number;
   private graph: RosGraph | null = null;
   private readonly topics = new Map<string, FrameTopic>();
+  // A cursor from a previous binding must never suppress a different source's first frame.
+  private nextSeq = 1;
   private counts = { requests: 0, frames: 0, encodes: 0, bytes: 0 };
 
   constructor(opts: FrameServerOptions) {
@@ -222,7 +228,11 @@ export class FrameServer {
 
   setGraph(graph: RosGraph): void {
     this.graph = graph;
-    for (const rec of this.topics.values()) this.bind(rec);
+    for (const [key, rec] of this.topics) {
+      const entry = graph.topics.find((t) => t.dataKeyexpr === key && t.publishers.length > 0);
+      if (entry) rec.entry = entry;
+      else this.drop(rec);
+    }
   }
 
   stats() {
@@ -232,15 +242,21 @@ export class FrameServer {
   async request(raw: unknown): Promise<{ header: FrameHeader; image?: Uint8Array }> {
     const req = validateFrameRequest(raw);
     this.counts.requests += 1;
-    const rec = this.retain(req.topic);
-    rec.lastRequested = this.now();
-    const base = (): FrameHeader => ({
-      v: VSTATE_VERSION, epoch: this.epoch, seq: rec.seq,
-      ...(rec.entry ? { t: rec.entry.typeName, d: rec.entry.domainId } : {}),
-      ...(this.isStale(rec) ? { s: 1 as const } : {}),
-      ...(rec.entry ? { hz: this.store.getSnapshot(rec.entry.dataKeyexpr)?.hz } : {}),
+    const select = () => this.graph?.topics.filter((t) => t.name === req.topic && t.publishers.length > 0 &&
+      (req.domain_id === undefined || req.domain_id === t.domainId) && (IMAGE_TYPES as readonly string[]).includes(t.typeName)) ?? [];
+    const matches = select();
+    const unavailable = (ambiguous: boolean): FrameHeader => ({
+      v: VSTATE_VERSION, epoch: this.epoch, seq: 0,
+      ...(ambiguous ? { e: "Ambiguous image source. Choose a unique ROS domain and image schema." } : {}),
     });
-    if (!rec.entry) return { header: base() };
+    if (matches.length !== 1) return { header: unavailable(matches.length > 1) };
+    const rec = this.retain(matches[0]);
+    // The graph can change during a long poll or an encode, including a second domain appearing.
+    const lostSource = (): FrameHeader | undefined => {
+      const current = select();
+      if (current.length !== 1 || this.topics.get(current[0].dataKeyexpr) !== rec) return unavailable(current.length > 1);
+    };
+    rec.lastRequested = this.now();
     const known = req.epoch === this.epoch ? req.since ?? 0 : 0;
     let held = 0;
     if (rec.seq === 0 || rec.seq === known) {
@@ -248,9 +264,20 @@ export class FrameServer {
       await this.waitForFrame(rec, known);
       held = Math.round(this.now() - t0);
       rec.lastRequested = this.now();
-      if (rec.seq === 0 || rec.seq === known) return { header: { ...base(), held } };
+      const lost = lostSource();
+      if (lost) return { header: lost };
     }
-    const seq = rec.seq;
+    // Capture timing and identity alongside the raw bytes, before the asynchronous encoder
+    // yields to the next sample. Heartbeats carry no new pixels and no new arrival time.
+    const { seq, arrivedAt, interval, entry } = rec;
+    const base = (): FrameHeader => ({
+      v: VSTATE_VERSION, epoch: this.epoch, seq, held,
+      t: entry.typeName, d: entry.domainId, type_hash: entry.typeHash,
+      hz: this.store.getSnapshot(entry.dataKeyexpr)?.hz,
+      ...(arrivedAt !== undefined && !entry.transientLocal && this.now() - arrivedAt > Math.max(this.staleMs, 3 * (interval ?? 0))
+        ? { s: 1 as const } : {}),
+    });
+    if (seq === 0 || seq === known) return { header: base() };
     const key = `${req.max_width}|${req.quality}|${req.format}|${req.normalize}`;
     let pending = rec.encoded.get(key);
     if (!pending) {
@@ -260,21 +287,23 @@ export class FrameServer {
     }
     try {
       const frame = await pending;
+      const lost = lostSource();
+      if (lost) return { header: lost };
       if (frame.bytes.length > FRAME_LIMITS.replyBytes) {
-        return { header: { ...base(), seq, held, e: `frame too large (${frame.bytes.length} B > ${FRAME_LIMITS.replyBytes} B) — lower max_width or quality` } };
+        return { header: { ...base(), e: `frame too large (${frame.bytes.length} B > ${FRAME_LIMITS.replyBytes} B) — lower max_width or quality` } };
       }
       this.counts.frames += 1;
       this.counts.bytes += frame.bytes.length;
       return {
         header: {
-          ...base(), seq, held, w: frame.width, h: frame.height, mime: frame.mime,
+          ...base(), w: frame.width, h: frame.height, mime: frame.mime,
           sw: frame.sw, sh: frame.sh, enc: frame.enc, stamp: frame.stamp,
-          age: rec.arrivedAt === undefined ? undefined : Math.max(0, Math.round(this.now() - rec.arrivedAt)),
+          age: arrivedAt === undefined ? undefined : Math.max(0, Math.round(this.now() - arrivedAt)),
         },
         image: frame.bytes,
       };
     } catch (e) {
-      return { header: { ...base(), seq, held, e: `frame: ${e instanceof Error ? e.message : String(e)}` } };
+      return { header: { ...base(), e: `frame: ${e instanceof Error ? e.message : String(e)}` } };
     }
   }
 
@@ -292,72 +321,49 @@ export class FrameServer {
 
   // ---- topics --------------------------------------------------------------------------------
 
-  private retain(topic: string): FrameTopic {
-    let rec = this.topics.get(topic);
+  private retain(entry: TopicEntry): FrameTopic {
+    // The data key includes domain, name, type and hash. Auto and explicit viewers of the
+    // same source share work, while same-name cameras in different domains never do.
+    let rec = this.topics.get(entry.dataKeyexpr);
     if (rec) return rec;
     if (this.topics.size >= FRAME_LIMITS.topics) {
       const oldest = [...this.topics.values()].sort((a, b) => a.lastRequested - b.lastRequested)[0];
       this.drop(oldest);
     }
-    rec = { topic, seq: 0, lastRequested: this.now(), encoded: new Map(), waiters: new Set() };
-    this.topics.set(topic, rec);
-    this.bind(rec);
+    rec = { entry, seq: 0, lastRequested: this.now(), encoded: new Map(), waiters: new Set() };
+    this.topics.set(entry.dataKeyexpr, rec);
+    // Raw bytes only: decoding waits for a request, so an unwatched 1080p stream costs no decode.
+    rec.handle = this.store.acquire(entry, { decode: false, raw: true });
+    rec.unlisten = this.store.subscribe(entry.dataKeyexpr, () => this.onSample(rec));
+    this.onSample(rec); // a sample the store already holds (another consumer of the topic)
     return rec;
   }
 
-  private bind(rec: FrameTopic): void {
-    const entry = this.graph?.topics.find((t) => t.name === rec.topic && (IMAGE_TYPES as readonly string[]).includes(t.typeName));
-    if (entry?.dataKeyexpr === rec.entry?.dataKeyexpr) {
-      if (entry) rec.entry = entry;
-      return;
-    }
-    this.unbind(rec);
-    if (!entry) return;
-    rec.entry = entry;
-    // Raw bytes only: decoding waits for a request, so an unwatched 1080p stream costs no decode.
-    rec.handle = this.store.acquire(entry, { decode: false, raw: true });
-    rec.decoder = undefined;
-    rec.unlisten = this.store.subscribe(entry.dataKeyexpr, () => this.onSample(rec));
-    this.onSample(rec); // a sample the store already holds (another consumer of the topic)
-  }
-
-  private unbind(rec: FrameTopic): void {
+  private drop(rec: FrameTopic): void {
+    this.topics.delete(rec.entry.dataKeyexpr);
     rec.unlisten?.();
     rec.handle?.release();
-    rec.entry = rec.handle = rec.unlisten = rec.decoder = undefined;
-    rec.raw = rec.arrivedAt = rec.interval = undefined;
     rec.encoded.clear();
-  }
-
-  private drop(rec: FrameTopic): void {
-    this.unbind(rec);
-    this.topics.delete(rec.topic);
     for (const wake of [...rec.waiters]) wake();
   }
 
   private onSample(rec: FrameTopic): void {
-    if (!rec.entry) return;
     const snap = this.store.getSnapshot(rec.entry.dataKeyexpr);
     if (!snap?.raw || snap.raw === rec.raw) return;
-    const now = this.now();
+    const now = snap.lastAt ?? this.now();
     if (rec.arrivedAt !== undefined) rec.interval = now - rec.arrivedAt;
     rec.raw = snap.raw;
     rec.arrivedAt = now;
-    rec.seq = Math.max(rec.seq + 1, 1);
+    rec.seq = this.nextSeq++;
     rec.encoded.clear();
     for (const wake of [...rec.waiters]) wake();
-  }
-
-  private isStale(rec: FrameTopic): boolean {
-    if (rec.arrivedAt === undefined || rec.entry?.transientLocal) return false;
-    return this.now() - rec.arrivedAt > Math.max(this.staleMs, 3 * (rec.interval ?? 0));
   }
 
   private waitForFrame(rec: FrameTopic, known: number): Promise<void> {
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout>;
       const wake = () => {
-        if (rec.seq !== known && rec.seq !== 0 || !this.topics.has(rec.topic)) finish();
+        if (rec.seq !== known && rec.seq !== 0 || !this.topics.has(rec.entry.dataKeyexpr)) finish();
       };
       const finish = () => {
         clearTimeout(timer);
@@ -370,7 +376,7 @@ export class FrameServer {
   }
 
   private async encode(rec: FrameTopic, req: ReturnType<typeof validateFrameRequest>) {
-    const entry = rec.entry!;
+    const entry = rec.entry;
     const raw = rec.raw!;
     rec.decoder ??= this.resolver.resolve({ flavor: "ros2", typeName: entry.typeName, rihsHash: entry.typeHash });
     const message = (await rec.decoder).decode(raw);

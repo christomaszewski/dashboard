@@ -11,6 +11,9 @@ import type { RosImageWidgetConfig } from "./spec";
 const world = vi.hoisted(() => ({ topics: [] as TopicEntry[], store: null as TopicStore | null, status: "connected", active: true,
   frame: { level: 0 } as Record<string, unknown>, frameCalls: [] as unknown[][] }));
 vi.mock("../ros/RosGraphContext", () => ({ useRosGraphContext: () => ({ graph: { topics: world.topics }, store: world.store }) }));
+vi.mock("../ros/useLivelinessGraph", () => ({
+  publisherTypeQuery: (type: string) => type, useLivelinessGraph: () => ({ topics: world.topics }),
+}));
 vi.mock("../transport/TransportContext", () => ({ useTransportContext: () => ({ status: world.status }) }));
 vi.mock("../shell/TabActivity", () => ({ useTabActive: () => world.active }));
 vi.mock("../vstate/useVehicleFrame", () => ({ useVehicleFrame: (...args: unknown[]) => { world.frameCalls.push(args); return world.frame; } }));
@@ -38,6 +41,7 @@ const publish = async (entry = world.topics[0], message = frame) => {
 beforeEach(() => {
   vi.useFakeTimers();
   callbacks = new Map(); world.topics = [topic()]; world.status = "connected"; world.active = true;
+  world.frame = { level: 0 }; world.frameCalls = [];
   announcements = new Map();
   put = vi.fn();
   const ctx = { createImageData: (width: number, height: number) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }), putImageData: put };
@@ -176,19 +180,39 @@ it("draws a sensor_msgs/CompressedImage with the browser's own decoder", async (
   vi.unstubAllGlobals();
 });
 
+const vehicleImage = (widget = settings) => <VehicleStateCtx.Provider value={{ enabled: true, client: null, frames: null }}>
+  <TopicSourceCtx.Provider value="vehicle"><RosImageWidget widget={widget} /></TopicSourceCtx.Provider>
+</VehicleStateCtx.Provider>;
+
+it("disables ambiguous vehicle frames until a unique ROS domain is selected", async () => {
+  world.topics.push(topic(undefined, 2));
+  const view = render(vehicleImage());
+  expect(screen.getByText("Choose a ROS domain for this image topic.")).toBeTruthy();
+  expect(world.frameCalls.at(-1)?.[2]).toBe(false);
+  fireEvent.change(screen.getByRole("combobox", { name: "ROS domain for Lidar" }), { target: { value: "2" } });
+  expect(world.frameCalls.at(-1)).toEqual([settings.topic, expect.objectContaining({ domainId: 2, expected: world.topics[1] }), true]);
+  world.topics.push({ ...topic(undefined, 2), typeHash: "other", dataKeyexpr: "other/schema" });
+  view.rerender(vehicleImage());
+  expect(screen.getByText("Multiple image schemas are advertised for this topic in the same domain.")).toBeTruthy();
+  expect(world.frameCalls.at(-1)?.[2]).toBe(false);
+  expect(subscribe).not.toHaveBeenCalled();
+});
+
+it("respects the configured domain even before browser discovery catches up", () => {
+  render(vehicleImage({ ...settings, domain_id: 0 }));
+  expect(world.frameCalls.at(-1)).toEqual([settings.topic, expect.objectContaining({ domainId: 0, expected: undefined }), true]);
+  expect(subscribe).not.toHaveBeenCalled();
+});
+
 it("shows vehicle frames on Home with vehicle state, never subscribing to the raw image", async () => {
   world.frame = { level: 1, url: "blob:frame-1", receivedAt: Date.now(), bytes: 20480,
     header: { v: 1, epoch: "e", seq: 4, t: "sensor_msgs/msg/Image", w: 320, h: 16, sw: 1024, sh: 64, enc: "mono16", age: 120 } };
-  world.frameCalls = [];
-  render(<VehicleStateCtx.Provider value={{ enabled: true, client: null, frames: null }}>
-    <TopicSourceCtx.Provider value="vehicle"><RosImageWidget widget={{ ...settings, max_width: 320, quality: 50 }} /></TopicSourceCtx.Provider>
-  </VehicleStateCtx.Provider>);
+  render(vehicleImage({ ...settings, max_width: 320, quality: 50 }));
   await tick();
   expect(callbacks.size).toBe(0);
   expect(screen.getByRole("img").getAttribute("src")).toBe("blob:frame-1");
   expect(screen.getByText("320 × 16 of 1024 × 64 · mono16 · 20 KB")).toBeTruthy();
   expect(screen.getByText("reduced for the link")).toBeTruthy();
   expect(screen.getByText("live")).toBeTruthy();
-  expect(world.frameCalls.at(-1)).toEqual(["/ouster/nearir_image", { maxHz: 2, maxWidth: 320, quality: 50, format: "jpeg", normalize: true }, true]);
-  world.frame = { level: 0 };
+  expect(world.frameCalls.at(-1)).toEqual(["/ouster/nearir_image", { maxHz: 2, maxWidth: 320, quality: 50, format: "jpeg", normalize: true, expected: world.topics[0] }, true]);
 });

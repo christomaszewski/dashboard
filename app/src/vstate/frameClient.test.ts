@@ -4,8 +4,8 @@ import { TransportError } from "../transport/reconnecting";
 import type { GetReply, Transport, TransportGetOptions } from "../transport/types";
 import type { Decoder, SchemaResolver } from "../schema/types";
 import { FakeStore } from "./testkit";
-import { FrameServer, serveFrameQuery } from "./frames";
-import { FrameFetcher, type FrameUpdate } from "./frameClient";
+import { encodeFrameReply, FrameServer, serveFrameQuery, type FrameHeader } from "./frames";
+import { FrameFetcher, type FrameOptions, type FrameUpdate } from "./frameClient";
 
 const CAM = "@ros2_lv/0/z/1/1/MP/%/%/cam/%camera%image_raw/sensor_msgs::msg::dds_::Image_/RIHS01_cc/2:2:1,10";
 const graph = buildGraph([CAM]);
@@ -62,15 +62,58 @@ describe("FrameFetcher", () => {
     server.close();
     vi.useRealTimers();
   });
-  const start = (maxHz = 2) => {
+  const start = (maxHz = 2, options: Partial<FrameOptions> = {}) => {
     fetcher = new FrameFetcher({
       transport: link, base: "fleet/r1/dash/d/state", topic: "/camera/image_raw",
-      options: { maxHz, maxWidth: 640, quality: 60, format: "jpeg", normalize: true },
+      options: { maxHz, maxWidth: 640, quality: 60, format: "jpeg", normalize: true, ...options },
       onUpdate: (u) => updates.push(u),
     });
     fetcher.start();
   };
   const frames = () => updates.filter((u) => u.image);
+
+  it("sends an explicit zero domain and checks the returned identity, including on legacy servers", async () => {
+    const header: FrameHeader = { v: 1, epoch: "older", seq: 1, d: 3, t: "sensor_msgs/msg/Image", mime: "image/jpeg" };
+    link.get = async (keyexpr, opts) => {
+      link.requests.push(JSON.parse(new TextDecoder().decode(opts?.payload)));
+      return [{ keyexpr, payload: encodeFrameReply(header, new Uint8Array([1])) }];
+    };
+    start(2, { domainId: 0, expected: graph.topics[0] });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(link.requests[0]).toMatchObject({ domain_id: 0 });
+    expect(updates.at(-1)).toMatchObject({ error: expect.stringMatching(/domain/), clear: true });
+    header.d = 0;
+    header.type_hash = "RIHS01_unexpected";
+    await vi.advanceTimersByTimeAsync(500);
+    expect(updates.at(-1)).toMatchObject({ error: expect.stringMatching(/schema/), clear: true });
+    expect(frames()).toHaveLength(0);
+    delete header.type_hash; // older server: domain and type agree with the unique local publisher
+    await vi.advanceTimersByTimeAsync(500);
+    expect(link.requests.at(-1)).toMatchObject({ since: 0 });
+    expect(frames()).toHaveLength(1);
+  });
+
+  it("does not display an unverified legacy image or advance its cursor without discovery", async () => {
+    link.get = async (keyexpr) => [{ keyexpr, payload: encodeFrameReply({
+      v: 1, epoch: "old", seq: 1, d: 0, t: "sensor_msgs/msg/Image", mime: "image/jpeg",
+    }, new Uint8Array([1])) }];
+    start();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(updates.at(-1)).toMatchObject({ error: expect.stringMatching(/Cannot verify/), clear: true });
+    expect(fetcher.request().since).toBe(0);
+    expect(frames()).toHaveLength(0);
+  });
+
+  it("keeps the cursor tied to displayed pixels through a heartbeat from a restarted vehicle", async () => {
+    publish();
+    start();
+    await vi.advanceTimersByTimeAsync(10);
+    const first = fetcher.request();
+    expect(first).toMatchObject({ epoch: "e1", since: 1 });
+    link.get = async (keyexpr) => [{ keyexpr, payload: encodeFrameReply({ v: 1, epoch: "e2", seq: 0 }) }];
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fetcher.request()).toEqual(first);
+  });
 
   it("never asks faster than max_hz, and only for frames newer than the one shown", async () => {
     publish();
