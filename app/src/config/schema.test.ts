@@ -4,6 +4,7 @@ import { isPanelWidget, parseDashboardConfig, parseHome, parseLayout, parseTabs,
 const FULL = `
 service: dashboard
 name: dash-1
+title: "Vehicle 17 Dashboard"
 web_port: 8081
 ws_port: 10001
 home:
@@ -47,6 +48,7 @@ describe("parseDashboardConfig", () => {
   it("parses the flat instance keys and a full home block", () => {
     const cfg = parseDashboardConfig(FULL);
     expect(cfg).toMatchObject({ name: "dash-1", web_port: 8081, ws_port: 10001 });
+    expect(cfg.title).toBe("Vehicle 17 Dashboard");
     expect(cfg.home?.fatal).toBeUndefined();
     expect(cfg.home?.title).toBe("Mission Overview");
     const widgets = cfg.home!.widgets;
@@ -62,6 +64,12 @@ describe("parseDashboardConfig", () => {
       ok: true,
       widget: { type: "topic_value", field: "voltage", warn_below: 22.0, err_below: 20.0 },
     });
+  });
+
+  it("uses the default title for empty, invalid or unrendered standalone config", () => {
+    for (const value of ["'   '", "null", "[]", "'Vehicle {{ vehicle_id }} Dashboard'"]) {
+      expect(parseDashboardConfig(`title: ${value}`).title).toBeUndefined();
+    }
   });
 
   it("handles a config with no home block", () => {

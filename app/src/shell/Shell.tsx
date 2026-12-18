@@ -1,4 +1,4 @@
-import { Suspense, lazy, useRef, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useRef, type ReactNode } from "react";
 import { useTransportContext } from "../transport/TransportContext";
 import { CameraConsole } from "../streams/CameraConsole";
 import { LifecycleServicesCard } from "../lifecycle/LifecycleServicesCard";
@@ -30,8 +30,15 @@ const Ros3DTab = lazy(() => import("../ros3d/Ros3DTab"));
  * opt into (`tabs:` — Home is the only default) are not rendered at all, and the heavy Clouds tab
  * mounts on FIRST visit (kept mounted after) so its chunk only loads when someone opens it.
  */
-export function Shell({ title, tabs }: { title?: string; tabs?: TabVisibility }) {
+export function Shell({ title, subtitle, tabs }: { title?: string; subtitle?: string; tabs?: TabVisibility }) {
   const { status, error, locator } = useTransportContext();
+  const brand = title ?? "Vehicle Dashboard";
+  const caption = subtitle ?? (title ? undefined : "Phase 1");
+  useEffect(() => {
+    const previous = document.title;
+    document.title = brand;
+    return () => { document.title = previous; };
+  }, [brand]);
   const visible = visibleTabs(tabs);
   const { routed, navigate } = useHashRoute();
   const tab = routed !== null && visible.includes(routed) ? routed : visible[0];
@@ -51,7 +58,7 @@ export function Shell({ title, tabs }: { title?: string; tabs?: TabVisibility })
     <>
       <header className="topbar">
         <span className="brand">
-          Vehicle Dashboard<small>{title ?? "Phase 1"}</small>
+          {brand}{caption && <small>{caption}</small>}
         </span>
         <TabBar tabs={visible} tab={tab} navigate={navigate} />
         <CurrentRunIndicators />

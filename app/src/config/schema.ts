@@ -118,6 +118,8 @@ export interface ParsedHome {
 
 export interface DashboardConfig {
   name?: string;
+  /** Dashboard header and browser tab. Rig renders deployment variables before launch. */
+  title?: string;
   web_port?: number;
   ws_port?: number;
   /** Try a laptop bridge first. Omitted = ws/127.0.0.1:10000; false = vehicle only. */
@@ -393,8 +395,11 @@ export function parseDashboardConfig(yamlText: string): DashboardConfig {
     try { ros3d = parseSceneOverrides(doc.ros3d); }
     catch (e) { ros3d_error = e instanceof Error ? e.message : String(e); }
   }
+  // A standalone preview may be serving a Rig template directly. Avoid labeling it with a marker.
+  const title = optStr(doc, "title")?.trim();
   return {
     name: optStr(doc, "name"),
+    title: title && !/\{\{\s*[a-z][a-z0-9_]*\s*\}\}/.test(title) ? title : undefined,
     web_port: optNum(doc, "web_port"),
     ws_port: optNum(doc, "ws_port"),
     local_bridge: doc.local_bridge === false ? false : optStr(doc, "local_bridge"),

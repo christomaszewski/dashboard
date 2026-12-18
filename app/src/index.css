@@ -69,6 +69,7 @@ body {
 }
 
 .brand {
+  overflow-wrap: anywhere;
   font-size: 1.02rem;
   font-weight: 650;
   letter-spacing: 0.01em;

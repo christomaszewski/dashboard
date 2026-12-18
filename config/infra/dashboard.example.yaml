@@ -5,6 +5,8 @@
 # Copy/edit per deployment.
 service: dashboard
 name: dashboard       # instance name -> compose project (rig requires it unique across the vehicle)
+# title: "Vehicle {{vehicle_id}} Dashboard"  # Rig expands deployment variables in the header and browser tab.
+# title: "Field Operations"                  # Use a literal title for standalone launches.
 web_port: 8080        # http: the React bundle        -> http://<vehicle-ip>:<web_port>
 ws_port: 10000        # remote-api websocket (zenoh-ts) -> ws://<vehicle-ip>:<ws_port>
 

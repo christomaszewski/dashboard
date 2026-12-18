@@ -145,6 +145,23 @@ policy/service-selection flags. Standalone launches without pins retain normal C
 Update the dashboard launcher package in existing deployments to use this contract; no dashboard
 image rebuild is required for the launcher change alone.
 
+### Dashboard title
+
+Set `title` at the top level of the dashboard instance YAML, alongside `name`. For example,
+in `config/infra/dashboard.yaml` you can use
+
+```yaml
+title: "Vehicle {{vehicle_id}} Dashboard"
+```
+
+Rig resolves the deployment variables when it renders the config. With `vehicle_id: 17`, the header
+and browser tab both read **Vehicle 17 Dashboard**. Other Rig variables work too, including values
+defined in the deployment's `vars` map. Use only public values because the browser can read the
+rendered YAML. Run `rig up dashboard` after changing the template or variables, then refresh the page.
+
+For standalone use, set a literal title such as `title: "Field Operations"`. Omitting `title` keeps
+**Vehicle Dashboard**. The optional `home.title` remains a separate caption in the header.
+
 ## Layout
 
 ```

@@ -19,7 +19,8 @@ function ConnectedApp() {
   const wsPort = config.phase === "ready" ? config.config.ws_port : undefined;
   const localBridge = config.phase === "ready" ? config.config.local_bridge : undefined;
   const { vehicleLocator, localLocator } = bridgeLocators(wsPort, localBridge);
-  const title = config.phase === "ready" ? config.config.home?.title : undefined;
+  const title = config.phase === "ready" ? config.config.title : undefined;
+  const subtitle = config.phase === "ready" ? config.config.home?.title : undefined;
   const tabs = config.phase === "ready" ? config.config.tabs : undefined;
   const vehicleState = config.phase === "ready" && config.config.vehicle_state === true;
   const rigAgent = config.phase === "ready" && config.config.rig_agent === true;
@@ -34,7 +35,7 @@ function ConnectedApp() {
                 <RadioOptionsCtx.Provider value={radio}>
                   <PlaybackProvider>
                     <RigProvider enabled={rigAgent}>
-                      <Shell title={title} tabs={tabs} />
+                      <Shell title={title} subtitle={subtitle} tabs={tabs} />
                     </RigProvider>
                   </PlaybackProvider>
                 </RadioOptionsCtx.Provider>

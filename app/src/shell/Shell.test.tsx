@@ -36,6 +36,26 @@ describe("the tab shell", () => {
     vi.useRealTimers();
   });
 
+  it("uses the dashboard title for both the header and browser tab and keeps the Home caption separate", () => {
+    const shell = (title?: string, subtitle?: string) => (
+      <TransportCtx.Provider value={{ transport, status: "connected", error: "", locator: "ws://test" }}>
+        <RosGraphProvider><Shell title={title} subtitle={subtitle} /></RosGraphProvider>
+      </TransportCtx.Provider>
+    );
+    const { rerender } = render(shell("Vehicle 17 Dashboard", "Mission Overview"));
+    const header = within(screen.getByRole("banner"));
+    expect(header.getByText("Vehicle 17 Dashboard")).toBeTruthy();
+    expect(header.getByText("Mission Overview")).toBeTruthy();
+    expect(document.title).toBe("Vehicle 17 Dashboard");
+    rerender(shell("Operations"));
+    expect(header.queryByText("Phase 1")).toBeNull();
+    expect(document.title).toBe("Operations");
+    rerender(shell());
+    expect(header.getByText("Vehicle Dashboard")).toBeTruthy();
+    expect(header.getByText("Phase 1")).toBeTruthy();
+    expect(document.title).toBe("Vehicle Dashboard");
+  });
+
   it("keeps a hidden tab from holding the whole ROS graph open", async () => {
     render(
       <TransportCtx.Provider value={{ transport, status: "connected", error: "", locator: "ws://test" }}>
