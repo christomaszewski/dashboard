@@ -18,6 +18,18 @@ import { pluckField } from "../home/pluck";
 import { renderTemplate, parseTemplate } from "../home/template";
 
 describe("vehicle-state protocol", () => {
+  it("validates encoded ROS service identities without accepting arbitrary health paths", () => {
+    const check = (health: string) => validateViewSpec({ v: 1, items: [{ health }] });
+    for (const key of ["*", "fleet/rover-3/svc/camera.1/health", "ros2/7/%2Fsensors%2Fdiagnostics/left%20wheel%2Ftemp"]) {
+      expect(check(key).items).toEqual([{ health: key }]);
+    }
+    for (const key of [
+      "ros2/-1/%2Fdiag/motor", "ros2/NaN/%2Fdiag/motor", "ros2/1/relative/motor",
+      "ros2/1/%2Fdiag/", "ros2/1/%2Fdiag/motor/b", "ros2/1/%2Fdiag/%FF",
+      "ros2/1/%2Fdiag/" + "x".repeat(256), "fleet/*/svc/camera/health",
+    ]) expect(() => check(key)).toThrow(/health key/);
+  });
+
   it("quantizes to the display quantum without binary noise", () => {
     expect(quantize(0.1 + 0.2, 0.001)).toBe(0.3);
     expect(quantize(37.123456789, 1e-7)).toBe(37.1234568);

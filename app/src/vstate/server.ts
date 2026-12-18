@@ -412,7 +412,7 @@ export class VehicleStateServer {
 
   private healthState(rec: ItemRecord): ItemState {
     const services = this.health?.list() ?? [];
-    if (rec.spec.health === "*") return { hk: services.map((s) => s.key).sort() };
+    if (rec.spec.health === "*") return { hk: services.map((s) => s.key).sort(), ros_health: 1 };
     const service = services.find((s) => s.key === rec.spec.health);
     const h = rec.health!;
     if (!service) {

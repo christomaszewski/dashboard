@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildGraph } from "../ros/graph";
 import { pluckField } from "../home/pluck";
 import { VehicleStateClient } from "./client";
+import { encodeMessage, LIMITS, type ViewSpec } from "./protocol";
 import { VehicleStateServer } from "./server";
 import { FakeStore, LoopbackTransport } from "./testkit";
 
@@ -147,6 +148,30 @@ describe("VehicleStateClient ↔ VehicleStateServer", () => {
     link.down = false;
     await vi.advanceTimersByTimeAsync(600);
     expect(client.getSnapshot(h.key)!.message).toEqual({ orientation: { z: 0.9 } });
+  });
+
+  it.each([1, 230])("keeps widgets and fleet health live when diagnostics exceed the view budget (name length %i)", async (length) => {
+    store.emit(imuKey, { message: { orientation: { z: 0.5 } } });
+    const generic = Array.from({ length: LIMITS.items }, (_, n) => client.acquire({
+      health: `ros2/1/%2Fdiagnostics/${String(n).padStart(3, "0")}${"x".repeat(length)}`,
+    }));
+    // Register a configured widget and fleet health after the large set of discovered items.
+    const widget = client.acquire(heading);
+    client.acquire({ health: "*" });
+    client.acquire({ health: "fleet/r1/svc/imu/health" });
+    await vi.advanceTimersByTimeAsync(100);
+    const view = link.calls[0].body as ViewSpec;
+    expect(view.items).toContainEqual({ health: "fleet/r1/svc/imu/health" });
+    expect(view.items.length).toBeLessThanOrEqual(LIMITS.items);
+    expect(encodeMessage(view).length).toBeLessThanOrEqual(LIMITS.specBytes);
+    if (length > 1) expect(view.items.length).toBeLessThan(LIMITS.items);
+    expect(client.getSnapshot(widget.key)?.message).toEqual({ orientation: { z: 0.5 } });
+    const last = generic.pop()!;
+    expect(client.getSnapshot(last.key)?.error).toMatch(/view limit/);
+    for (const item of generic) item.release();
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(client.getSnapshot(last.key)).not.toBeNull();
+    expect(client.getSnapshot(last.key)?.error).toBeUndefined();
   });
 
   it("drops released items from the view after the linger", async () => {

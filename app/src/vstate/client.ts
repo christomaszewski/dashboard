@@ -9,6 +9,7 @@ import { applyHealthUpdate, healthFromWire, type HealthWire } from "./healthWire
 import { TransportError } from "../transport/reconnecting";
 import type { Transport } from "../transport/types";
 import {
+  LIMITS,
   VSTATE_VERSION,
   canonicalItem,
   decodeMessage,
@@ -91,8 +92,8 @@ export class VehicleStateClient {
   /** Of the current view, the items to ask for whole on the next poll. */
   private fresh = new Set<string>();
   private generation = 0;
-  private wakeUp: () => void = () => undefined;
-  private woken: Promise<typeof SUPERSEDED> = this.armWake();
+  private wakeUp?: () => void;
+  private legacyHealth = false;
   private viewTimer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private closed = false;
@@ -168,7 +169,7 @@ export class VehicleStateClient {
     if (this.viewTimer !== null) clearTimeout(this.viewTimer);
     for (const item of this.items.values()) if (item.linger !== null) clearTimeout(item.linger);
     this.items.clear();
-    this.wakeUp();
+    this.wakeUp?.();
   }
 
   // ---- view membership -----------------------------------------------------------------------
@@ -187,27 +188,46 @@ export class VehicleStateClient {
     if (this.closed || this.viewTimer !== null) return;
     this.viewTimer = setTimeout(() => {
       this.viewTimer = null;
-      // Sorted, so operators showing the same widgets share one view on the vehicle.
-      this.wanted = [...this.items.values()].filter((i) => !i.invalid).map((i) => i.sig).sort();
+      this.wanted = this.selectView();
       this.generation += 1;
-      this.wakeUp();
+      this.wakeUp?.();
       if (!this.running && this.items.size > 0) void this.run();
     }, this.debounceMs);
   }
 
-  private armWake(): Promise<typeof SUPERSEDED> {
-    return new Promise((resolve) => {
-      this.wakeUp = () => {
-        this.woken = this.armWake();
-        resolve(SUPERSEDED);
-      };
-    });
+  /** A large discovery index must not crowd the configured widgets out of the view. */
+  private selectView(): string[] {
+    const priority = (key?: string) => !key || key === "*" ? 0 : key.startsWith("ros2/") ? 2 : 1;
+    const candidates = [...this.items.values()].filter(i => !i.invalid)
+      .sort((a, b) => priority(a.spec.health) - priority(b.spec.health) || (a.sig < b.sig ? -1 : 1));
+    const sigs: string[] = [];
+    let bytes = encodeMessage({ v: VSTATE_VERSION, items: [] }).length;
+    for (const item of candidates) {
+      if (this.legacyHealth && item.spec.health?.startsWith("ros2/")) continue;
+      const size = encodeMessage(item.spec).length + (sigs.length ? 1 : 0);
+      if (sigs.length < LIMITS.items && bytes + size <= LIMITS.specBytes) {
+        sigs.push(item.sig);
+        bytes += size;
+      } else {
+        this.complete.delete(item); // request a full snapshot when space becomes available
+        const error = "vehicle state: view limit reached, item omitted";
+        if (item.snapshot?.error !== error) {
+          item.snapshot = { key: item.sig, error };
+          this.notify(item.sig);
+        }
+      }
+    }
+    return sigs.sort(); // identical views share one registration on the vehicle
   }
 
-  /** Resolve with the operation, or SUPERSEDED as soon as the view changes (the late result is dropped). */
-  private orWake<T>(op: Promise<T>): Promise<T | typeof SUPERSEDED> {
-    op.catch(() => undefined);
-    return Promise.race([op, this.woken]);
+  /** Each wait owns its wake promise so completed polls leave no handlers on a long-lived view. */
+  private async orWake<T>(op: Promise<T>): Promise<T | typeof SUPERSEDED> {
+    const wake = new Promise<typeof SUPERSEDED>(resolve => { this.wakeUp = () => resolve(SUPERSEDED); });
+    try {
+      return await Promise.race([op, wake]);
+    } finally {
+      this.wakeUp = undefined;
+    }
   }
 
   // ---- the poll loop -------------------------------------------------------------------------
@@ -264,6 +284,13 @@ export class VehicleStateClient {
           backoff = 1000;
           await this.orWake(sleep(Math.max(0, this.minIntervalMs - (performance.now() - started))));
         } catch (e) {
+          // A rollback can reject the old view before we can read the replacement health index.
+          if (!this.legacyHealth && e instanceof Error && /\.health must be/.test(e.message) &&
+              sigs.some(sig => this.items.get(sig)?.spec.health?.startsWith("ros2/"))) {
+            this.legacyHealth = true;
+            this.since = 0;
+            this.scheduleViewChange();
+          }
           // Link trouble (refused while reconnecting, a missed deadline) keeps the last values: the
           // connection pill already says so. Only a vehicle that does not answer marks the items.
           const link = e instanceof TransportError;
@@ -334,6 +361,10 @@ export class VehicleStateClient {
       if (!item) continue; // released since this view was registered
       const whole = full || fresh.has(item.sig);
       let state = received;
+      if (this.legacyHealth && item.spec.health === "*" && state.ros_health === 1) {
+        this.legacyHealth = false;
+        this.scheduleViewChange();
+      }
       if (item.spec.health && item.spec.health !== "*") {
         if (state.hu !== undefined) {
           const merged = !whole && this.view?.healthDelta && item.healthWire && !state.hd
@@ -416,18 +447,20 @@ function mergeSeries(item: ClientItem, state: ItemState, full: boolean): readonl
 
 function toSnapshot(item: ClientItem, state: ItemState): VehicleSnapshot {
   const fields = item.spec.fields ?? [];
+  // Older servers enumerate generic diagnostics but reject the entire view if one is requested.
+  const legacyRos = state.ros_health !== 1 && state.hk?.some((key) => key.startsWith("ros2/"));
   return {
     key: item.sig,
     typeName: state.t,
     domainId: state.d,
     message: fields.length > 0 && state.f ? sparseMessage(fields, state.f) : undefined,
     hz: state.hz,
-    error: state.e,
+    error: state.e ?? (legacyRos ? "Update dashboard-state to view ROS diagnostics without fleet metadata." : undefined),
     warning: state.w,
     latched: state.l === 1 || undefined,
     stale: state.s === 1 || undefined,
     alive: state.a === undefined ? undefined : state.a === 1,
-    healthKeys: state.hk,
+    healthKeys: legacyRos ? state.hk?.filter((key) => !key.startsWith("ros2/")) : state.hk,
     health: state.hd ? healthFromWire(state.hd) : undefined,
     currentRun: state.run ? parseRigCurrentRun(encodeMessage(state.run)) ?? undefined : undefined,
   };

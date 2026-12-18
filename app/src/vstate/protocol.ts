@@ -3,6 +3,7 @@
 // client import the same specs, signatures, projection and JSON codec, so "which value would render"
 // has one definition on both sides of the radio.
 import { pluckField } from "../home/pluck";
+import { rosDiagnosticKey } from "../health/diagnostics";
 import type { DecodedMessage } from "../schema/types";
 import type { HealthUpdate, HealthWire } from "./healthWire";
 import type { RigCurrentRun } from "../rig/types";
@@ -103,6 +104,8 @@ export interface ItemState {
   a?: 0 | 1;
   /** Health "*": the service keys. */
   hk?: string[];
+  /** This index supports registering generic ROS diagnostics as individual services. */
+  ros_health?: 1;
   /** Health service: as the vehicle's discovery holds it, with ages instead of timestamps. */
   hd?: HealthWire;
   /** Negotiated health freshness and fields changed since the caller's cursor. */
@@ -136,6 +139,21 @@ const HEALTH_RE = /^fleet\/[A-Za-z0-9_.-]+\/svc\/[A-Za-z0-9_.-]+\/health$/;
 const TOPIC_RE = /^\/[A-Za-z0-9_~{}/]*$/;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
+function isHealthKey(key: string): boolean {
+  if (HEALTH_RE.test(key)) return true;
+  // Match exactly the representation created by discovery, including escaped slashes.
+  const parts = key.split("/");
+  if (parts.length !== 4 || parts[0] !== "ros2" || !parts[3]) return false;
+  const domain = Number(parts[1]);
+  if (!Number.isSafeInteger(domain) || domain < 0) return false;
+  try {
+    const topic = decodeURIComponent(parts[2]);
+    return isRosTopicName(topic) && rosDiagnosticKey(domain, topic, decodeURIComponent(parts[3])) === key;
+  } catch {
+    return false; // malformed percent encoding
+  }
+}
+
 function fail(message: string): never {
   throw new Error(message);
 }
@@ -157,7 +175,7 @@ function validateItem(raw: unknown, i: number): ItemSpec {
     return { node: raw.node };
   }
   if (raw.health !== undefined) {
-    if (typeof raw.health !== "string" || raw.health.length > 256 || (raw.health !== "*" && !HEALTH_RE.test(raw.health))) {
+    if (typeof raw.health !== "string" || raw.health.length > 256 || (raw.health !== "*" && !isHealthKey(raw.health))) {
       fail(`items[${i}].health must be "*" or a health key`);
     }
     return { health: raw.health };

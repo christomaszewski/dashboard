@@ -45,16 +45,26 @@ export function useVehicleHealth(client: VehicleStateClient | null, options?: He
     mirrorRef.current = mirror;
     mirror.observe((all) => setServices(all.filter((s) => wanted(s, optionsRef.current))));
     const watched = new Map<string, { release(): void; unsubscribe(): void; last?: HealthService }>();
+    const issues = new Map<string, string>();
+    const report = (key: string, error?: string) => {
+      if (issues.get(key) === error) return;
+      if (error) issues.set(key, error);
+      else issues.delete(key);
+      // During an outage every item has the same error as the index.
+      const indexError = issues.get("*");
+      setErrors(indexError ? [indexError] : Array.from(issues, ([id, reason]) => `${id}: ${reason}`));
+    };
     const index = client.acquire({ health: "*" });
     const sync = () => {
       const snap = client.getSnapshot(index.key);
-      setErrors(snap?.error ? [snap.error] : []);
+      report("*", snap?.error);
       const keys = new Set(snap?.healthKeys ?? []);
       for (const [key, w] of watched) {
         if (keys.has(key)) continue;
         w.unsubscribe();
         w.release();
         watched.delete(key);
+        report(key);
         mirror.forget(key);
       }
       for (const key of keys) {
@@ -62,7 +72,9 @@ export function useVehicleHealth(client: VehicleStateClient | null, options?: He
         const handle = client.acquire({ health: key });
         const entry: { release(): void; unsubscribe(): void; last?: HealthService } = { release: handle.release, unsubscribe: () => undefined };
         const update = () => {
-          const service = client.getSnapshot(handle.key)?.health;
+          const snapshot = client.getSnapshot(handle.key);
+          report(key, snapshot?.error);
+          const service = snapshot?.health;
           if (!service || service === entry.last) return;
           entry.last = service;
           const ttl = optionsRef.current?.ros_stale_after_s;
@@ -86,6 +98,7 @@ export function useVehicleHealth(client: VehicleStateClient | null, options?: He
       void mirror.stop();
       mirrorRef.current = null;
       setServices([]);
+      setErrors([]);
     };
   }, [client]);
 

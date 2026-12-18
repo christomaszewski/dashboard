@@ -125,6 +125,7 @@ ItemState = {
   hs?: [index, ageMs, min, max, last][];     // changed history buckets
   a?: 0 | 1;               // node items: present in the vehicle's graph
   hk?: string[];           // health "*": the service keys
+  ros_health?: 1;          // health "*" supports diagnostic keys without fleet metadata
   hd?: HealthWire;         // one health service, with ages instead of timestamps
   run?: RigCurrentRun;     // cached open-run snapshot (docs/CURRENT_RUN.md)
 }
@@ -211,9 +212,16 @@ keeps only the newest sample of the topic (`sensor_msgs/Image` or `CompressedIma
 only when a widget asks, downscales it to the widget's `max_width`, and encodes JPEG or WebP at its
 `quality` with sharp (libvips) — once per frame and size, however many operators watch.
 
+- **Source selection.** A frame request can specify `domain_id`, including zero. The vehicle
+  requires one advertised image schema for that name in the chosen domain, or across all domains
+  in Auto. Select a domain in the widget if the same image topic exists in several domains.
+  Replies identify the source with `d`, `t` and `type_hash`. Older vehicles can ignore `domain_id`
+  and omit the hash, so the browser checks their domain and type against a unique locally
+  discovered image source before displaying pixels. Upgrade dashboard-state first on mixed fleets.
 - **Pull, one request in flight per widget**, at most `max_hz` frames a second (default 2). The
   vehicle holds a request until it has a frame newer than the one shown, so an idle camera costs a
-  heartbeat every 2 s.
+  heartbeat every 2 s. The displayed age follows the encoded sample through a slow encode and
+  subsequent heartbeats. Only a new frame resets its arrival time.
 - **Sized to the link.** The browser times each frame's crossing (round trip minus the vehicle's
   hold). Frames slower than 1.5 × their interval step down in size and quality (75%, 50%, 35%,
   25% of `max_width`; quality −10 to −30); five quick ones in a row step back up.
@@ -289,6 +297,12 @@ after the reload.
   the complete service and mirrors it into its own health discovery,
   so the Health tab, Home health widgets, preflight health checks, events and staleness work
   unchanged, and the instance's `health:` filters apply.
+
+The index advertises `ros_health: 1` when it accepts generic diagnostic keys. These take the
+form `ros2/<domain>/<encoded topic>/<encoded instance>`, with each string encoded using
+`encodeURIComponent`. With an older server, the browser keeps fleet health active and reports
+that generic diagnostics require a `dashboard-state` update. If the registration limits are
+reached, the browser prioritizes configured widgets and fleet services and reports skipped items.
 
 Health updates are lossless: levels, messages, arbitrary scalar diagnostics, producer sequence and
 sample IDs all retain their exact values. Unchanged names, identity fields, metric keys and alert

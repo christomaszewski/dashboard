@@ -47,7 +47,7 @@ export interface HealthService {
   source?: "native" | "ros2";
   sourceLabel?: string;
   fallbackTtlMs?: number;
-  key: string; // fleet/<vehicle>/svc/<instance>/health
+  key: string; // fleet/<vehicle>/svc/<instance>/health or ros2/<domain>/<encoded topic>/<encoded instance>
   vehicleId: string;
   instance: string;
   snapshot: HealthSnapshot;

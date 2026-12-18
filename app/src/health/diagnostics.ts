@@ -26,13 +26,18 @@ export function diagnosticStatuses(message: Record<string, unknown>): HealthStat
   });
 }
 
+/** A local lookup key. Neither the topic nor a diagnostic name can add path segments. */
+export function rosDiagnosticKey(domain: number, topic: string, instance: string): string {
+  return `ros2/${domain}/${encodeURIComponent(topic)}/${encodeURIComponent(instance)}`;
+}
+
 export function diagnosticIdentity(topic: TopicEntry, status: HealthStatus) {
   const v = status.values;
-  const instance = typeof v["health.instance"] === "string" ? v["health.instance"] : status.name;
+  const instance = typeof v["health.instance"] === "string" && v["health.instance"] ? v["health.instance"] : status.name;
   const vehicleId = typeof v["health.vehicle_id"] === "string" ? v["health.vehicle_id"] : "";
   const fleet = /^[^/*?#]+$/.test(instance) && /^[^/*?#]+$/.test(vehicleId);
   return {
-    key: fleet ? `fleet/${vehicleId}/svc/${instance}/health` : `ros2/${topic.domainId}/${encodeURIComponent(topic.name)}/${encodeURIComponent(instance)}`,
+    key: fleet ? `fleet/${vehicleId}/svc/${instance}/health` : rosDiagnosticKey(topic.domainId, topic.name, instance),
     vehicleId: fleet ? vehicleId : `ROS domain ${topic.domainId}`,
     instance,
     service: typeof v["health.service"] === "string" ? v["health.service"] : "ROS diagnostics",
