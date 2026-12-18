@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
@@ -341,6 +342,53 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse((self.repo / "tools" / "__pycache__").exists())
         self.assertTrue(all(entry["args"][-3:] == ["config", "--format", "json"] or entry["args"] == ["compose", "version"]
                             for entry in self.entries()))
+
+    def test_launcher_keeps_paths_literal_and_actuation_opt_in(self):
+        clouds = r"project $HOME/clouds = west & east\trial"
+        self.config.write_text(f"name: dash-test_1\nclouds_dir: {json.dumps(clouds)}\n"
+                               "web_port: 1\nws_port: 65535\nstate_ws_port: '12345'\nrig_actuate: treu\n")
+        self.inventory()
+        env = self.entries()[-1]["env"]
+        self.assertEqual(env["DASH_CLOUDS_HOST"], str(self.fleet / clouds))
+        self.assertEqual(env["DASH_NAME"], "dash-test_1")
+        self.assertEqual(env["DASH_WEB_PORT"], "1")
+        self.assertEqual(env["DASH_WS_PORT"], "65535")
+        self.assertEqual(env["DASH_STATE_WS_PORT"], "12345")
+        self.assertEqual(env["DASH_RIG_ACTUATE"], "0")
+
+    def test_launcher_refuses_unsafe_names_ports_and_multiline_or_nul_paths(self):
+        for field, value in (("name", "../outside"), ("name", "two words"), ("name", ""),
+                             ("web_port", 0), ("ws_port", 65536), ("state_ws_port", -1),
+                             ("ws_port", "1.5"), ("web_port", True), ("state_ws_port", "invalid"),
+                             ("clouds_dir", "one\ntwo"), ("rig_root", "one\rtwo"),
+                             ("rig_data_dir", "data\nDASH_RIG_ACTUATE=1"), ("rig_mount", "one\0two")):
+            with self.subTest(field=field, value=value):
+                self.config.write_text(f"{field}: {json.dumps(value)}\n")
+                result = self.invoke("runtime-images")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"dash_env: {field}", result.stderr)
+        self.assertTrue(all(entry["args"] == ["compose", "version"] for entry in self.entries()))
+
+    def test_launcher_refuses_unknown_helper_exports(self):
+        (self.repo / "tools" / "dash_env.py").write_text("print('DASH_WEB_IMAGE=unrecognized')\n")
+        result = self.invoke("runtime-images")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected config assignment", result.stderr)
+        self.assertEqual([entry["args"] for entry in self.entries()], [["compose", "version"]])
+
+    def test_launcher_only_exports_poll_periods_the_agent_can_wait_for(self):
+        for value in ("nan", "inf", "-inf", "1e500", threading.TIMEOUT_MAX + 1):
+            with self.subTest(value=value):
+                self.config.write_text(f"rig_poll_s: {json.dumps(value)}\n")
+                result = self.invoke("runtime-images")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("dash_env: rig_poll_s", result.stderr)
+        self.assertTrue(all(entry["args"] == ["compose", "version"] for entry in self.entries()))
+        for value in (2.5, threading.TIMEOUT_MAX):
+            with self.subTest(value=value):
+                self.config.write_text(f"rig_poll_s: {value}\n")
+                self.inventory()
+                self.assertEqual(float(self.entries()[-1]["env"]["DASH_RIG_POLL_S"]), value)
 
     def test_registry_catalog_overrides_and_unused_agent_not_in_inventory(self):
         override = "localhost:5000/dashboard-web@sha256:" + "d" * 64

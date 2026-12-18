@@ -42,9 +42,18 @@ CONFIG_ABS="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"
 
 docker compose version >/dev/null 2>&1 || { echo "dash-up: needs the Docker Compose v2 plugin ('docker compose')" >&2; exit 1; }
 
-# config -> env (instance name + host ports). Simple tokens, no spaces.
+# Capture the helper's exit status before consuming any assignments. Values are literal data,
+# including spaces, quotes, backslashes and dollar signs in host paths.
 DASH_CONFIG_ENV="$("$PYTHON" "$REPO/tools/dash_env.py" "$CONFIG_ABS")"
-eval "$(printf '%s\n' "$DASH_CONFIG_ENV" | sed 's/^/export /')"
+while IFS= read -r assignment; do
+  case "$assignment" in
+    DASH_NAME=*|DASH_WEB_PORT=*|DASH_WS_PORT=*|DASH_BRIDGE_MEM_LIMIT=*|DASH_CLOUDS_HOST=*|\
+    DASH_RIG_AGENT=*|DASH_RIG_ACTUATE=*|DASH_RIG_ROOT=*|DASH_RIG_DATA=*|DASH_RIG_MOUNT=*|\
+    DASH_VEHICLE_STATE=*|DASH_VEHICLE_ID=*|DASH_STATE_KEY=*|DASH_STATE_WS_PORT=*|DASH_RIG_POLL_S=*)
+      export "$assignment" ;;
+    *) echo "dash-up: unexpected config assignment from dash_env.py" >&2; exit 1 ;;
+  esac
+done <<< "$DASH_CONFIG_ENV"
 # The SAME config file is bind-mounted into dashboard-web (docker-compose.external-config.yml) and
 # served at /config/dashboard.yaml — the app reads its `home:` block + ws_port at load.
 export DASH_CONFIG_HOST="$CONFIG_ABS"

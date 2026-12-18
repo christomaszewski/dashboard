@@ -6,10 +6,12 @@ present; stock python3 supports the mapping/list/flow forms used by dashboard co
 YAML requires PyYAML and fails explicitly rather than silently losing a service dependency.
 """
 import json
+import math
 import os
 import re
 import socket
 import sys
+import threading
 
 KEY_SEGMENT = re.compile(r"[^A-Za-z0-9_-]+")
 TAB_IDS = ("home", "health", "cameras", "ros", "ros3d", "rig", "logs", "clouds", "debug")
@@ -257,13 +259,24 @@ def state_key(cfg: dict) -> str:
     return f"fleet/{vehicle_id(cfg)}/dash/{key_segment(name, 'name')}/state"
 
 
+def port(cfg: dict, key: str, default: int) -> int:
+    value = str(cfg.get(key, default))
+    if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= 65535:
+        raise SystemExit(f"dash_env: {key} must be an integer from 1 to 65535")
+    return int(value)
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         sys.exit("usage: dash_env.py <dashboard-config.yaml>")
     cfg = load(sys.argv[1])
-    print(f"DASH_NAME={cfg.get('name', 'dashboard')}")
-    print(f"DASH_WEB_PORT={cfg.get('web_port', 8080)}")
-    print(f"DASH_WS_PORT={cfg.get('ws_port', 10000)}")
+    # The instance name also selects the directory under var/run/ for generated configs.
+    name = cfg.get("name", "dashboard")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+        raise SystemExit("dash_env: name must match [A-Za-z0-9][A-Za-z0-9_-]*")
+    print(f"DASH_NAME={name}")
+    print(f"DASH_WEB_PORT={port(cfg, 'web_port', 8080)}")
+    print(f"DASH_WS_PORT={port(cfg, 'ws_port', 10000)}")
     # Memory guard for the remote-api bridges: zenoh-ts 1.9's plugin queues without bound for a
     # browser that cannot keep up (bench: +16 MB/s for one raw camera over a 128 kbit/s link). Past
     # this the kernel restarts the bridge, not the vehicle's other services. 0 = no limit.
@@ -272,35 +285,32 @@ def main() -> None:
         print(f"dash_env: bridge_mem_limit is not a size like 512m: {limit!r} (using 512m)", file=sys.stderr)
         limit = "512m"
     print(f"DASH_BRIDGE_MEM_LIMIT={limit}")
-    # Optional: a host dir of point-cloud files for the Clouds tab. Emitted only when set —
-    # dash-up applies the clouds compose overlay only when this variable is non-empty.
-    clouds = cfg.get("clouds_dir")
-    if isinstance(clouds, str) and clouds:
-        print(f"DASH_CLOUDS_HOST={clouds}")
     # Resolve dependencies from the same tabs/widgets the browser renders; explicit flags win.
     print(f"DASH_RIG_AGENT={int(rig_agent_required(cfg))}")
     print(f"DASH_RIG_ACTUATE={int(truthy(cfg.get('rig_actuate')))}")
-    for key, var in (("rig_root", "DASH_RIG_ROOT"), ("rig_data_dir", "DASH_RIG_DATA"), ("rig_mount", "DASH_RIG_MOUNT")):
+    # Each optional mount must fit in one literal environment assignment.
+    for key, var in (("clouds_dir", "DASH_CLOUDS_HOST"), ("rig_root", "DASH_RIG_ROOT"),
+                     ("rig_data_dir", "DASH_RIG_DATA"), ("rig_mount", "DASH_RIG_MOUNT")):
         value = cfg.get(key)
         if isinstance(value, str) and value:
+            if any(c in value for c in "\0\r\n"):
+                raise SystemExit(f"dash_env: {key} may not contain NUL or a line break")
             print(f"{var}={value}")
     # Optional: vehicle state (docs/VEHICLE_STATE.md) — dashboard-state and its loopback-only bridge.
     # Identity is also needed when dash-up enables the lightweight run feed from RIG_DATA_DIR.
     print(f"DASH_VEHICLE_STATE={int(truthy(cfg.get('vehicle_state')))}")
     print(f"DASH_VEHICLE_ID={vehicle_id(cfg)}")
     print(f"DASH_STATE_KEY={state_key(cfg)}")
-    port = cfg.get("state_ws_port", 10001)
-    try:
-        print(f"DASH_STATE_WS_PORT={int(port)}")
-    except (TypeError, ValueError):
-        print(f"dash_env: state_ws_port is not a port number: {port!r} (using 10001)", file=sys.stderr)
-        print("DASH_STATE_WS_PORT=10001")
+    print(f"DASH_STATE_WS_PORT={port(cfg, 'state_ws_port', 10001)}")
     poll = cfg.get("rig_poll_s")
     if poll is not None and not isinstance(poll, bool):
         try:
-            print(f"DASH_RIG_POLL_S={float(poll):g}")
-        except (TypeError, ValueError):
-            print(f"dash_env: rig_poll_s is not a number: {poll!r}", file=sys.stderr)
+            seconds = float(poll)
+        except (TypeError, ValueError, OverflowError):
+            raise SystemExit("dash_env: rig_poll_s must be a finite number")
+        if not math.isfinite(seconds) or seconds > threading.TIMEOUT_MAX:
+            raise SystemExit(f"dash_env: rig_poll_s must be finite and at most {threading.TIMEOUT_MAX} seconds")
+        print(f"DASH_RIG_POLL_S={int(seconds) if seconds.is_integer() else seconds}")
 
 
 if __name__ == "__main__":
