@@ -8,10 +8,12 @@ without one it renders a built-in default.
 
 ## Dev
 
+Use a patched Node 26 LTS release. Keep the dev server on loopback. For shared access, use the Caddy image.
+
 ```sh
 cd app
-npm install
-npm run dev                        # http://localhost:5173 (host:true → also on the LAN)
+npm ci
+npm run dev                        # http://127.0.0.1:5173 (loopback only)
 # point at a remote vehicle's sidecar:
 VITE_REMOTE_API_LOCATOR=ws/<vehicle-ip>:10000 npm run dev
 ```
@@ -24,8 +26,7 @@ use `VITE_VEHICLE_HOST=<vehicle-ip> npm run dev`. See [local bridge setup](../do
 `npm install` / `npm ci` runs `patches/zenoh-ts.mjs` to make the pinned 1.9.0 SDK connection attempts
 bounded and cancellable. This is required for fallback; production image builds also apply it.
 
-> zenoh-ts pulls a wasm keyexpr module; `vite-plugin-wasm` + `vite-plugin-top-level-await` are wired
-> in `vite.config.ts` to handle it. Drop them if a clean build shows they're unneeded.
+> Zenoh uses `vite-plugin-wasm` and native top-level await. Check browser support on operator devices.
 
 ## Build
 

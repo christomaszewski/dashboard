@@ -60,7 +60,7 @@ describe("CamerasWidget", () => {
     expect(modes()).toEqual(["grid", "grid"]);
     expect(screen.queryByLabelText("add a feed")).toBeNull();
     expect(document.querySelector("button[title='unsubscribe']")).toBeNull();
-    expect((document.querySelector(".console-grid") as HTMLElement).style.gridTemplateColumns).toBe("repeat(2, minmax(0, 1fr))");
+    expect((document.querySelector(".console-grid") as HTMLElement).style.gridTemplateColumns).toMatch(/^repeat\(2, minmax\(0(?:px)?, 1fr\)\)$/);
   });
 
   it("with nothing discovered it waits", () => {

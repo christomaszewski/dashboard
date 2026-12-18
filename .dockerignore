@@ -7,3 +7,6 @@
 deploy/www
 var
 .claude
+# Local development configuration and scans must stay out of images.
+app/public/config
+app/.env*

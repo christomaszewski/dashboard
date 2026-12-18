@@ -1,7 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import wasm from "vite-plugin-wasm";
-import topLevelAwait from "vite-plugin-top-level-await";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
@@ -23,17 +22,24 @@ function sourceFiles(path: string): string[] {
     ? sourceFiles(join(path, entry.name)) : entry.isFile() ? [join(path, entry.name)] : []);
 }
 for (const file of [...sourceFiles(join(app, "src")), ...sourceFiles(join(app, "patches")),
-  ...["package.json", "package-lock.json", "vite.config.ts"].map(name => join(app, name))].sort()) {
+  ...["index.html", "public/sw.js", "package.json", "package-lock.json", "vite.config.ts"].map(name => join(app, name))].sort()) {
   hash.update(relative(app, file)); hash.update("\0"); hash.update(readFileSync(file)); hash.update("\0");
 }
 const sourceHash = hash.digest("hex");
 
-// zenoh-ts pulls a wasm keyexpr module; the wasm + top-level-await plugins let Vite handle it.
-// (If a clean build shows they're unnecessary, drop them.)
+// zenoh-ts imports WebAssembly. Modern browsers support top-level await natively.
 export default defineConfig({
   define: { __DASHBOARD_BUILD__: JSON.stringify({ revision, dirty, builtAt: new Date().toISOString(), sourceHash }) },
-  plugins: [react(), wasm(), topLevelAwait()],
+  plugins: [react(), wasm(), {
+    name: "dashboard-service-worker",
+    apply: "build",
+    generateBundle() {
+      this.emitFile({ type: "asset", fileName: "sw.js", source: readFileSync(join(app, "public/sw.js")) });
+    },
+  }],
+  // Only the offline worker belongs in a production bundle. Keep local public/config files private.
+  build: { copyPublicDir: false },
   worker: { format: "es" }, // PointCloud2 worker lazily imports the bundled ROS message definitions.
-  server: { host: true, port: 5173 }, // host:true → reachable on the LAN during dev
+  server: { host: "127.0.0.1", port: 5173 }, // LAN access requires an explicit --host.
   // build outDir = default (app/dist); deploy/Dockerfile.web bakes the bundle into the dashboard-web image.
 });

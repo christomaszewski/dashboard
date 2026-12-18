@@ -1,6 +1,6 @@
 import { defineConfig } from "vitest/config";
 
-// Standalone vitest config on purpose: vite.config.ts pulls in the wasm/top-level-await plugins for
+// Standalone vitest config on purpose: vite.config.ts pulls in the WebAssembly plugin for
 // zenoh-ts, which the node-environment unit tests neither need nor want.
 export default defineConfig({
   test: {

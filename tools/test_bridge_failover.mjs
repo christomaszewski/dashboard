@@ -6,14 +6,16 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import ts from '../app/node_modules/typescript/lib/typescript.js';
+import { createRequire } from 'node:module';
 import { Session, Config } from '../app/node_modules/@eclipse-zenoh/zenoh-ts/dist/index.js';
+
+const { transform } = createRequire(new URL('../app/package.json', import.meta.url))('esbuild');
 
 // These transport modules have no runtime imports of one another. Compile the actual app source
 // in memory, resolving the SDK explicitly so the generated data URL needs no node_modules path.
 async function sourceModule(name) {
   const source = readFileSync(new URL(`../app/src/transport/${name}.ts`, import.meta.url), 'utf8');
-  let js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
+  let { code: js } = await transform(source, { loader: 'ts', target: 'es2022', format: 'esm' });
   const sdk = new URL('../app/node_modules/@eclipse-zenoh/zenoh-ts/dist/index.js', import.meta.url).href;
   js = js.replaceAll('"@eclipse-zenoh/zenoh-ts"', JSON.stringify(sdk));
   return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);

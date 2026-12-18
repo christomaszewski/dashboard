@@ -28,7 +28,7 @@ function ConfiguredView({ initial, storageKey, compact = false, active = true, o
   const choiceKey = `${storageKey}.${JSON.stringify(initial)}`;
   const [config, setConfig] = useState(() => sceneConfig(initial, loadChoice(choiceKey, validScene)));
   const [model, setModel] = useState<SceneModel>(); const [graphicsError, setGraphicsError] = useState("");
-  const [, refresh] = useState(0); const viewport = useRef<HTMLDivElement>(null); const renderer = useRef<SceneRenderer>();
+  const [, refresh] = useState(0); const viewport = useRef<HTMLDivElement>(null); const renderer = useRef<SceneRenderer | undefined>(undefined);
   const [ortho, setOrtho] = useState(false); const [addTopic, setAddTopic] = useState("");
   const runtime = useMemo(() => transport && resolver ? ros3dRuntime(transport, resolver) : null, [transport, resolver]);
   const configRef = useRef(config); configRef.current = config;

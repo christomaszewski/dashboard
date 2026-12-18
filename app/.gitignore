@@ -4,7 +4,7 @@ dist
 .vite
 .DS_Store
 
-# local dev instance config (Vite serves public/ at the root; committing this would bake it into
-# dist and defeat "absent -> default Home" on vehicles with no config mounted)
+# Local instance config and scans. The dev server serves these at /config/.
+# Production builds copy only sw.js from public/.
 public/config/
 dist-state

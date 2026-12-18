@@ -120,8 +120,9 @@ switching never drops video or subscriptions:
   the app fetches it at `/config/dashboard.yaml`. Edit the YAML on the host, then
   `docker compose restart dashboard-web` (single-file binds track the inode — rename-on-save
   editors need the restart) and refresh the page.
-- **Dev**: drop a config at `app/public/config/dashboard.yaml` (gitignored — never commit; it would
-  bake into `dist`) and `npm run dev`. Widget schema reference: the commented `home:` block in
+- **Dev**: keep the local config at `app/public/config/dashboard.yaml` and run `npm run dev` from
+  `app/`. Vite serves this directory only in development. Production builds include only `sw.js`
+  from `public/`. See the commented `home:` block in
   `config/infra/dashboard.example.yaml` — including the `layout:` grid (named areas + `area:` per
   widget) and `panel` widgets (grouped readout rows with `name:`/`unit:`, statuses, buttons).
 - Layout checks: widget placement matches the `areas:` ASCII grid; a bogus/duplicate `area:` shows
@@ -368,7 +369,7 @@ own compose project; the on-vehicle acceptance below is still required.
 
 Point the Vite dev server at the vehicle's sidecar:
 ```sh
-cd app && VITE_REMOTE_API_LOCATOR=ws/<vehicle-ip>:10000 npm run dev   # http://localhost:5173
+cd app && VITE_REMOTE_API_LOCATOR=ws/<vehicle-ip>:10000 npm run dev   # http://127.0.0.1:5173
 ```
 Serve the page over http so it can open the `ws://` signalling socket (an https page needs `wss`).
 
@@ -379,7 +380,7 @@ Serve the page over http so it can open the `ws://` signalling socket (an https 
 | status: **error** | sidecar down / locator unreachable. `docker compose -f deploy/docker-compose.yml logs dashboard-zenoh`; confirm `:10000` reachable and the router is up on `:7447`. |
 | **no streams** | producer not advertising, or on a different bus. Re-run `discovery_probe.py`; check the webrtc-bridge logs for `advertising fleet/...`; confirm both use `tcp/localhost:7447`. |
 | stream **won't play** | signalling reachability/scheme. The viewer rewrites the signalling host → the vehicle host (`vehicleHost()`), but `:8443` must be reachable from the browser, and an **http page needs a `ws://` signalling URL** (https ⇒ `wss`). Check the browser console. |
-| vite **wasm** build/dev error | keep `vite-plugin-wasm` + `vite-plugin-top-level-await` (already in `app/vite.config.ts`). |
+| vite **wasm** build/dev error | Check `vite-plugin-wasm` and ensure the browser supports native top-level await. |
 
 ## After this passes
 
